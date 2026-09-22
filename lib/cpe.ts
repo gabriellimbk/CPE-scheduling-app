@@ -553,8 +553,9 @@ export async function createCombinedStepOneOutput(combinedTimetableBuffer: Buffe
   return createUnavailabilitySheet(normalized);
 }
 
-function setGridBase(sheet: any, lastColumn: number, labelColumn: number, firstGroupColumn: number, includeSummary: boolean) {
-  sheet.range("A1:AZ55").style("fontFamily", "Aptos Narrow").style("fontSize", 11);
+function setGridBase(sheet: any, lastColumn: number, labelColumn: number, firstGroupColumn: number, includeSummary: boolean, lastRow = 55) {
+  const lastColumnName = columnName(lastColumn);
+  sheet.range(`A1:${lastColumnName}${lastRow}`).style("fontFamily", "Aptos Narrow").style("fontSize", 11);
   sheet.column("A").width(24.66);
   sheet.column("B").width(17.44);
   sheet.column("C").width(13);
@@ -575,8 +576,8 @@ function setGridBase(sheet: any, lastColumn: number, labelColumn: number, firstG
   sheet.range(`${columnName(firstGroupColumn)}4:${columnName(lastColumn)}4`).style("horizontalAlignment", CENTER);
   sheet.range("A5:C5").style("bold", true);
   if (includeSummary) sheet.range("D5:K5").style("bold", true).style("wrapText", true);
-  applyBorder(sheet.range(`A5:${includeSummary ? "K" : "C"}55`));
-  applyBorder(sheet.range(`${columnName(labelColumn)}1:${columnName(lastColumn)}4`));
+  applyBorder(sheet.range(`A5:${includeSummary ? "K" : "C"}${lastRow}`));
+  applyBorder(sheet.range(`${columnName(labelColumn)}1:${lastColumnName}4`));
 }
 
 export async function createUnavailabilitySheet(examDatesBuffer: Buffer) {
@@ -711,6 +712,15 @@ function findHeaderColumn(sheet: any, row: number, header: string) {
   throw new Error(`Could not find '${header}' in row ${row} of sheet '${sheet.name()}'.`);
 }
 
+function lastPopulatedHeaderColumn(sheet: any, firstColumn: number) {
+  for (let column = usedLastColumn(sheet); column >= firstColumn; column--) {
+    for (let row = 1; row <= 4; row++) {
+      if (clean(sheet.cell(row, column).value())) return column;
+    }
+  }
+  return firstColumn - 1;
+}
+
 function lastNamedRow(sheet: any) {
   for (let row = usedLastRow(sheet); row >= 6; row--) {
     if (clean(sheet.cell(row, 1).value())) return row;
@@ -724,8 +734,10 @@ function createScheduleSheet(workbook: any, unavailability: any) {
   const schedule = workbook.addSheet("Schedule");
   const unavLabelColumn = findHeaderColumn(unavailability, 3, "Subject Code");
   const unavFirst = unavLabelColumn + 1;
-  const unavLast = usedLastColumn(unavailability);
+  const unavLast = lastPopulatedHeaderColumn(unavailability, unavFirst);
   const lastColumn = 12 + Math.max(0, unavLast - unavFirst + 1);
+  const lastTeacherRow = lastNamedRow(unavailability);
+  const lastColumnName = columnName(lastColumn);
   for (let row = 1; row <= 55; row++) for (let col = 1; col <= 3; col++) setText(schedule, row, col, unavailability.cell(row, col).value());
   setText(schedule, 5, 4, "no. of normal invigilator session");
   setText(schedule, 5, 5, "no. of AA invigilator session");
@@ -743,12 +755,14 @@ function createScheduleSheet(workbook: any, unavailability: any) {
     const dest = 13 + (unavCol - unavFirst);
     for (let row = 1; row <= 4; row++) setText(schedule, row, dest, unavailability.cell(row, unavCol).value());
   }
-  setGridBase(schedule, lastColumn, 12, 13, true);
+  setGridBase(schedule, lastColumn, 12, 13, true, lastTeacherRow);
   setFill(schedule.range("D1:K4"), BLACK);
   setFill(schedule.range("L1:L4"));
-  schedule.range("D5:L55").style("wrapText", true);
-  schedule.range(`M6:${columnName(lastColumn)}55`).style("horizontalAlignment", CENTER).style("verticalAlignment", CENTER);
-  applyBorder(schedule.range(`K1:${columnName(lastColumn)}4`));
+  schedule.range(`D5:L${lastTeacherRow}`).style("wrapText", true);
+  const dutyGrid = schedule.range(`M6:${lastColumnName}${lastTeacherRow}`);
+  dutyGrid.style("horizontalAlignment", CENTER).style("verticalAlignment", CENTER);
+  applyBorder(dutyGrid);
+  applyBorder(schedule.range(`K1:${lastColumnName}4`));
   return schedule;
 }
 
@@ -896,12 +910,12 @@ function score(inv: Invigilator, paper: Paper, duty: Duty, targets: Record<strin
     aaBelowRank,
     aaAboveAfter * 40,
     projectedAa,
+    duty === "S" ? 0 : projectedMinutes,
     doubleAfter * 5,
     standbyBelowRank,
     standbyAboveAfter * 40,
     projectedStandby,
-    minuteDelta,
-    projectedMinutes
+    minuteDelta
   ].map((number) => String(number).padStart(8, "0")).concat(inv.name).join("|");
 }
 
@@ -977,6 +991,237 @@ function improveByTransfer(invigilators: Invigilator[], paperByColumn: Map<numbe
       if (changed) break;
     }
     if (!changed) break;
+  }
+}
+
+function rebalanceStandby(invigilators: Invigilator[], papers: Paper[], paperByColumn: Map<number, Paper>) {
+  const original = invigilators.flatMap((inv) => [...inv.assignments.entries()]
+    .filter(([, duty]) => duty === "S")
+    .map(([column]) => ({ inv, paper: paperByColumn.get(column)! })));
+  for (const { inv, paper } of original) removeAssignment(inv, paper, "S", paperByColumn);
+
+  const standbyPapers = papers.filter((paper) => paper.required.S > 0);
+  const totalRequired = standbyPapers.reduce((sum, paper) => sum + paper.required.S, 0);
+  const base = Math.floor(totalRequired / invigilators.length);
+  const extras = totalRequired % invigilators.length;
+
+  type Edge = { to: number; rev: number; capacity: number };
+  const solvePhase = (teacherCaps: number[], paperCaps: number[], excluded: Set<string>, allowSubjectConflict: boolean) => {
+    const source = 0;
+    const teacherStart = 1;
+    const paperStart = teacherStart + invigilators.length;
+    const sink = paperStart + standbyPapers.length;
+    const graph: Edge[][] = Array.from({ length: sink + 1 }, () => []);
+    const addEdge = (from: number, to: number, capacity: number) => {
+      const forward: Edge = { to, rev: graph[to].length, capacity };
+      const reverse: Edge = { to: from, rev: graph[from].length, capacity: 0 };
+      graph[from].push(forward);
+      graph[to].push(reverse);
+      return forward;
+    };
+    teacherCaps.forEach((capacity, teacherIndex) => addEdge(source, teacherStart + teacherIndex, capacity));
+    paperCaps.forEach((capacity, paperIndex) => addEdge(paperStart + paperIndex, sink, capacity));
+    const assignmentEdges: Array<{ teacherIndex: number; paperIndex: number; edge: Edge }> = [];
+    invigilators.forEach((inv, teacherIndex) => {
+      const candidates = standbyPapers.map((paper, paperIndex) => ({ paper, paperIndex }))
+        .filter(({ paper, paperIndex }) => paperCaps[paperIndex] > 0 && !excluded.has(`${teacherIndex}|${paperIndex}`) && canAssign(inv, paper) && (allowSubjectConflict || !teachesSubject(inv, paper.subject)))
+        .sort((a, b) => {
+          const aSessions = inv.dateSessions.get(a.paper.date);
+          const bSessions = inv.dateSessions.get(b.paper.date);
+          const aDouble = aSessions && !aSessions.has(a.paper.session) ? 1 : 0;
+          const bDouble = bSessions && !bSessions.has(b.paper.session) ? 1 : 0;
+          return aDouble - bDouble || a.paper.column - b.paper.column;
+        });
+      for (const { paperIndex } of candidates) {
+        assignmentEdges.push({ teacherIndex, paperIndex, edge: addEdge(teacherStart + teacherIndex, paperStart + paperIndex, 1) });
+      }
+    });
+    let flow = 0;
+    while (true) {
+      const previous: Array<{ node: number; edgeIndex: number } | null> = Array(graph.length).fill(null);
+      const queue = [source];
+      previous[source] = { node: source, edgeIndex: -1 };
+      for (let index = 0; index < queue.length && previous[sink] === null; index++) {
+        const node = queue[index];
+        for (let edgeIndex = 0; edgeIndex < graph[node].length; edgeIndex++) {
+          const edge = graph[node][edgeIndex];
+          if (edge.capacity <= 0 || previous[edge.to] !== null) continue;
+          previous[edge.to] = { node, edgeIndex };
+          queue.push(edge.to);
+          if (edge.to === sink) break;
+        }
+      }
+      if (previous[sink] === null) break;
+      for (let node = sink; node !== source;) {
+        const step = previous[node]!;
+        const edge = graph[step.node][step.edgeIndex];
+        edge.capacity -= 1;
+        graph[node][edge.rev].capacity += 1;
+        node = step.node;
+      }
+      flow++;
+    }
+    return {
+      flow,
+      assignments: assignmentEdges.filter(({ edge }) => edge.capacity === 0).map(({ teacherIndex, paperIndex }) => ({ teacherIndex, paperIndex }))
+    };
+  };
+
+  const attempt = (allowSubjectConflict: boolean) => {
+    const baseResult = solvePhase(Array(invigilators.length).fill(base), standbyPapers.map((paper) => paper.required.S), new Set(), allowSubjectConflict);
+    if (baseResult.flow !== base * invigilators.length) return null;
+    const selected = [...baseResult.assignments];
+    if (extras > 0) {
+      const paperCounts = standbyPapers.map((_, paperIndex) => selected.filter((item) => item.paperIndex === paperIndex).length);
+      const excluded = new Set(selected.map((item) => `${item.teacherIndex}|${item.paperIndex}`));
+      const extraResult = solvePhase(Array(invigilators.length).fill(1), standbyPapers.map((paper, paperIndex) => paper.required.S - paperCounts[paperIndex]), excluded, allowSubjectConflict);
+      if (extraResult.flow !== extras) return null;
+      selected.push(...extraResult.assignments);
+    }
+    return selected;
+  };
+
+  const selected = attempt(false) ?? attempt(true);
+  if (!selected || selected.length !== totalRequired) {
+    for (const { inv, paper } of original) addAssignment(inv, paper, "S");
+    return;
+  }
+  for (const { teacherIndex, paperIndex } of selected) addAssignment(invigilators[teacherIndex], standbyPapers[paperIndex], "S");
+}
+
+function improveStandbyDoubleDays(invigilators: Invigilator[], paperByColumn: Map<number, Paper>) {
+  for (let iteration = 0; iteration < 1200; iteration++) {
+    let changed = false;
+    for (let firstIndex = 0; firstIndex < invigilators.length; firstIndex++) {
+      const first = invigilators[firstIndex];
+      const firstColumns = [...first.assignments.entries()].filter(([, duty]) => duty === "S").map(([column]) => column).sort((a, b) => a - b);
+      for (let secondIndex = firstIndex + 1; secondIndex < invigilators.length; secondIndex++) {
+        const second = invigilators[secondIndex];
+        const secondColumns = [...second.assignments.entries()].filter(([, duty]) => duty === "S").map(([column]) => column).sort((a, b) => a - b);
+        for (const firstColumn of firstColumns) {
+          for (const secondColumn of secondColumns) {
+            if (firstColumn === secondColumn) continue;
+            const firstPaper = paperByColumn.get(firstColumn)!;
+            const secondPaper = paperByColumn.get(secondColumn)!;
+            if (!canAssign(first, secondPaper) || !canAssign(second, firstPaper)) continue;
+            const conflictsBefore = Number(teachesSubject(first, firstPaper.subject)) + Number(teachesSubject(second, secondPaper.subject));
+            const conflictsAfter = Number(teachesSubject(first, secondPaper.subject)) + Number(teachesSubject(second, firstPaper.subject));
+            if (conflictsAfter > conflictsBefore) continue;
+            const doubleBefore = getDoubleDays(first) + getDoubleDays(second);
+            removeAssignment(first, firstPaper, "S", paperByColumn);
+            removeAssignment(second, secondPaper, "S", paperByColumn);
+            addAssignment(first, secondPaper, "S");
+            addAssignment(second, firstPaper, "S");
+            if (getDoubleDays(first) + getDoubleDays(second) < doubleBefore) {
+              changed = true;
+              break;
+            }
+            removeAssignment(first, secondPaper, "S", paperByColumn);
+            removeAssignment(second, firstPaper, "S", paperByColumn);
+            addAssignment(first, firstPaper, "S");
+            addAssignment(second, secondPaper, "S");
+          }
+          if (changed) break;
+        }
+        if (changed) break;
+      }
+      if (changed) break;
+    }
+    if (!changed) break;
+  }
+}
+
+function getDoubleDaysAfterSwap(inv: Invigilator, removeColumn: number, addColumn: number, paperByColumn: Map<number, Paper>) {
+  const dateSessions = new Map<string, Set<string>>();
+  for (const column of inv.assignments.keys()) {
+    if (column === removeColumn) continue;
+    const paper = paperByColumn.get(column)!;
+    if (!dateSessions.has(paper.date)) dateSessions.set(paper.date, new Set());
+    dateSessions.get(paper.date)!.add(paper.session);
+  }
+  const addedPaper = paperByColumn.get(addColumn)!;
+  if (!dateSessions.has(addedPaper.date)) dateSessions.set(addedPaper.date, new Set());
+  dateSessions.get(addedPaper.date)!.add(addedPaper.session);
+  let count = 0;
+  for (const sessions of dateSessions.values()) if (sessions.has("AM") && sessions.has("PM")) count++;
+  return count;
+}
+
+function improveMinutesBySwap(invigilators: Invigilator[], paperByColumn: Map<number, Paper>, targetMinutes: number) {
+  const maximumDoubleDays = invigilators.reduce((sum, inv) => sum + getDoubleDays(inv), 0);
+  let currentMinutes = invigilators.map((inv) => inv.minutes);
+  let currentRange = countRange(currentMinutes);
+  let currentSquares = currentMinutes.reduce((sum, minutes) => sum + (minutes - targetMinutes) * (minutes - targetMinutes), 0);
+
+  for (let iteration = 0; iteration < 1200; iteration++) {
+    const currentDoubleDays = invigilators.reduce((sum, inv) => sum + getDoubleDays(inv), 0);
+    let best: {
+      firstIndex: number;
+      secondIndex: number;
+      firstColumn: number;
+      secondColumn: number;
+      duty: Duty;
+      firstMinutes: number;
+      secondMinutes: number;
+      range: number;
+      squares: number;
+    } | null = null;
+
+    for (let firstIndex = 0; firstIndex < invigilators.length; firstIndex++) {
+      const first = invigilators[firstIndex];
+      const firstAssignments = [...first.assignments.entries()].filter(([, duty]) => duty === "I" || duty === "AA").sort((a, b) => a[0] - b[0]);
+      for (let secondIndex = firstIndex + 1; secondIndex < invigilators.length; secondIndex++) {
+        const second = invigilators[secondIndex];
+        const secondAssignments = [...second.assignments.entries()].filter(([, duty]) => duty === "I" || duty === "AA").sort((a, b) => a[0] - b[0]);
+        for (const [firstColumn, firstDuty] of firstAssignments) {
+          const firstPaper = paperByColumn.get(firstColumn)!;
+          for (const [secondColumn, secondDuty] of secondAssignments) {
+            if (firstDuty !== secondDuty || firstColumn === secondColumn) continue;
+            const secondPaper = paperByColumn.get(secondColumn)!;
+            if (!canAssign(first, secondPaper) || !canAssign(second, firstPaper)) continue;
+            const conflictsBefore = Number(teachesSubject(first, firstPaper.subject)) + Number(teachesSubject(second, secondPaper.subject));
+            const conflictsAfter = Number(teachesSubject(first, secondPaper.subject)) + Number(teachesSubject(second, firstPaper.subject));
+            if (conflictsAfter > conflictsBefore) continue;
+
+            const firstAfter = first.minutes - dutyMinutes(firstPaper, firstDuty) + dutyMinutes(secondPaper, firstDuty);
+            const secondAfter = second.minutes - dutyMinutes(secondPaper, secondDuty) + dutyMinutes(firstPaper, secondDuty);
+            let minimum = Number.POSITIVE_INFINITY;
+            let maximum = Number.NEGATIVE_INFINITY;
+            let squares = 0;
+            for (let index = 0; index < currentMinutes.length; index++) {
+              const minutes = index === firstIndex ? firstAfter : index === secondIndex ? secondAfter : currentMinutes[index];
+              minimum = Math.min(minimum, minutes);
+              maximum = Math.max(maximum, minutes);
+              squares += (minutes - targetMinutes) * (minutes - targetMinutes);
+            }
+            const range = maximum - minimum;
+            if (range > currentRange || (range === currentRange && squares >= currentSquares)) continue;
+
+            const doubleDaysBefore = getDoubleDays(first) + getDoubleDays(second);
+            const doubleDaysAfter = getDoubleDaysAfterSwap(first, firstColumn, secondColumn, paperByColumn) + getDoubleDaysAfterSwap(second, secondColumn, firstColumn, paperByColumn);
+            const totalDoubleDaysAfter = currentDoubleDays - doubleDaysBefore + doubleDaysAfter;
+            if (totalDoubleDaysAfter > maximumDoubleDays) continue;
+
+            if (!best || range < best.range || (range === best.range && squares < best.squares)) {
+              best = { firstIndex, secondIndex, firstColumn, secondColumn, duty: firstDuty, firstMinutes: firstAfter, secondMinutes: secondAfter, range, squares };
+            }
+          }
+        }
+      }
+    }
+
+    if (!best) break;
+    const first = invigilators[best.firstIndex];
+    const second = invigilators[best.secondIndex];
+    const firstPaper = paperByColumn.get(best.firstColumn)!;
+    const secondPaper = paperByColumn.get(best.secondColumn)!;
+    removeAssignment(first, firstPaper, best.duty, paperByColumn);
+    removeAssignment(second, secondPaper, best.duty, paperByColumn);
+    addAssignment(first, secondPaper, best.duty);
+    addAssignment(second, firstPaper, best.duty);
+    currentMinutes = invigilators.map((inv) => inv.minutes);
+    currentRange = best.range;
+    currentSquares = best.squares;
   }
 }
 
@@ -1069,6 +1314,9 @@ export async function createDutyScheduleSheet(unavailabilityBuffer: Buffer) {
   const shortages = makeSchedule(papers, invigilators, targetMinutes);
   targetMinutes = invigilators.reduce((sum, inv) => sum + inv.minutes, 0) / invigilators.length;
   improveByTransfer(invigilators, paperByColumn, targetMinutes);
+  rebalanceStandby(invigilators, papers, paperByColumn);
+  improveStandbyDoubleDays(invigilators, paperByColumn);
+  improveMinutesBySwap(invigilators, paperByColumn, targetMinutes);
   writeSchedule(schedule, papers, invigilators, shortages);
   return outputWorkbook(workbook);
 }
