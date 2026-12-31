@@ -38,8 +38,8 @@ const steps: WorkflowStep[] = [
       {
         name: "combinedTimetable",
         label: "Examination Timetable input",
-        accept: ".xlsx,.xls",
-        helper: "Use the Examination Timetable workbook."
+        accept: ".xlsx",
+        helper: "Choose an Excel workbook (.xlsx)."
       }
     ],
     after: ["Download the generated Excel file.", "Fill in invigilator requirements, teacher details, and X marks before running Step 2."],
@@ -58,8 +58,8 @@ const steps: WorkflowStep[] = [
       {
         name: "unavailabilityWorkbook",
         label: "Completed Step 1 output",
-        accept: ".xlsx,.xls",
-        helper: "Use the Step 1 output after completing the yellow fields."
+        accept: ".xlsx",
+        helper: "Choose the Step 1 workbook (.xlsx) after completing the yellow fields."
       }
     ],
     after: ["Download and inspect the final schedule.", "Summary totals are formula-based so manual edits can still update counts."],
@@ -68,7 +68,18 @@ const steps: WorkflowStep[] = [
   }
 ];
 
+type TimetableIssue = {
+  row: number;
+  subject: string;
+  paper: string;
+  missingDate: string;
+  duplicateCells: string;
+  message: string;
+};
+
 type StepStatus = {
+  issues?: TimetableIssue[];
+  report?: string;
   busy: boolean;
   message: string;
   kind: "idle" | "ok" | "error";
@@ -83,6 +94,37 @@ function getDownloadName(response: Response, fallback: string) {
   const disposition = response.headers.get("content-disposition");
   const match = disposition?.match(/filename="?([^"]+)"?/i);
   return match?.[1] ?? fallback;
+}
+
+function CorrectionNotice({ status }: { status: StepStatus }) {
+  return (
+    <section className="corrections" aria-label="Timetable errors">
+      <div className="correction-head">
+        <div role="alert">
+          <strong>Check your timetable before continuing</strong>
+          <p>{status.message}</p>
+        </div>
+        {status.report && (
+          <a className="report-link" download="Timetable errors - check original.xlsx"
+            href={"data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64," + status.report}>
+            Download error report (.xlsx)
+          </a>
+        )}
+      </div>
+      <p>Use the row numbers below to find each error in your original file. The report shows the affected rows only.</p>
+      <div className="issue-list" tabIndex={0} role="region" aria-label="Rows to correct">
+        {status.issues?.map(issue => (
+          <div className="issue-row" key={issue.row}>
+            <strong>Row {issue.row}</strong>
+            <div>
+              <b>{[issue.paper, issue.subject].filter(Boolean).join(" · ")}</b>
+              <div>{issue.message}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 function VideoGuide() {
@@ -149,6 +191,16 @@ export default function Home() {
     event.preventDefault();
     const form = event.currentTarget;
     const data = new FormData(form);
+    for (const field of step.fields) {
+      const file = data.get(field.name);
+      if (!(file instanceof File) || !/\.xlsx$/i.test(file.name)) {
+        setStatuses(current => ({
+          ...current,
+          [step.id]: { busy: false, message: "Save your file as an Excel Workbook (.xlsx) and select it again.", kind: "error" }
+        }));
+        return;
+      }
+    }
 
     setStatuses((current) => ({
       ...current,
@@ -165,6 +217,16 @@ export default function Home() {
       if (!response.ok) {
         if (contentType.includes("application/json")) {
           const payload = await response.json();
+          if (response.status === 422 && Array.isArray(payload.issues)) {
+            setStatuses(current => ({
+              ...current,
+              [step.id]: {
+                busy: false, kind: "error", message: payload.error,
+                issues: payload.issues, report: payload.report
+              }
+            }));
+            return;
+          }
           throw new Error(payload.error ?? "The app could not complete this step.");
         }
         throw new Error("The app could not complete this step.");
@@ -238,7 +300,8 @@ export default function Home() {
                 {step.fields.map((field) => (
                   <label className="file-field" key={field.name}>
                     <span>{field.label}</span>
-                    <input name={field.name} type="file" accept={field.accept} required />
+                    <input name={field.name} type="file" accept={field.accept} required disabled={status.busy}
+                      onChange={() => setStatuses(current => ({ ...current, [step.id]: initialStatus[step.id] }))} />
                     <small>{field.helper}</small>
                   </label>
                 ))}
@@ -250,8 +313,8 @@ export default function Home() {
                     <div className="progress-bar" />
                   </div>
                 ) : null}
-                {status.message ? (
-                  <p className={`status ${status.kind}`}>{status.message}</p>
+                {status.issues?.length ? <CorrectionNotice status={status} /> : status.message ? (
+                  <p className={`status ${status.kind}`} role="status">{status.message}</p>
                 ) : null}
               </form>
 
