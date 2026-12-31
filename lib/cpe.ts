@@ -110,9 +110,33 @@ function convertToMinutes(value: unknown) {
   return Number.isFinite(parsed) ? Math.round(parsed) : 0;
 }
 
-function sessionFromTime(time: string) {
-  const match = time.match(/^\s*(\d{1,2}):/);
-  return match && Number(match[1]) >= 12 ? "PM" : "AM";
+function sessionFromTime(value: unknown, row?: number): "AM" | "PM" {
+  const text = clean(value).toUpperCase().replace(/([AP])\.\s*M\.?/g, "$1M");
+  const invalid = () => new Error(
+    "Invalid exam start time" + (row ? " in row " + row : "") +
+    ". Use an Excel time, 13:30 or 1:30 PM. For time ranges, specify AM or PM on the start time or use a 24-hour clock."
+  );
+  // Excel stores a time as the fractional part of a day.
+  if (/^(?:0?\.\d+|0)$/.test(text)) return Number(text) >= 0.5 ? "PM" : "AM";
+  if (typeof value === "number" && value >= 30000 && value < 3000000) {
+    return value % 1 >= 0.5 ? "PM" : "AM";
+  }
+  const [start, end] = text.split(/\s*(?:[-–—]|\bTO\b)\s*/);
+  const parts = start.match(/^(\d{1,2})(?:[:.]?(\d{2})(?::(\d{2}))?)?\s*(AM|PM)?$/);
+  if (!parts || Number(parts[2] ?? 0) > 59 || Number(parts[3] ?? 0) > 59) throw invalid();
+  const hour = Number(parts[1]);
+  if (parts[4]) {
+    if (hour < 1 || hour > 12) throw invalid();
+    return parts[4] === "PM" ? "PM" : "AM";
+  }
+  if (hour > 23 || !parts[2]) throw invalid();
+  // "1:30 - 4:30 PM" is unambiguous, unlike "11:30 - 1:00 PM".
+  if (end && /PM$/.test(end) && hour > 0 && hour < 12) {
+    const finish = end.match(/^(\d{1,2})(?:[:.]?(\d{2}))?\s*PM$/);
+    if (!finish || Number(finish[1]) > 12 || hour > Number(finish[1]) % 12) throw invalid();
+    return "PM";
+  }
+  return hour >= 12 ? "PM" : "AM";
 }
 
 function durationToMinutes(duration: string) {
@@ -468,7 +492,7 @@ function collectExamRows(examSheet: any) {
     const remarks = columns.remarks ? clean(examSheet.cell(row, columns.remarks).value()) : "";
     if (!sourceDate && !code && !paperNo && !subjectName) continue;
     const paper = `${code}/${paperNo}`;
-    const session = (helpers.duration ? clean(examSheet.cell(row, helpers.duration).value()) : "").toUpperCase() || sessionFromTime(timeText);
+    const session = (helpers.duration ? clean(examSheet.cell(row, helpers.duration).value()) : "").toUpperCase() || sessionFromTime(timeText, row);
     const normal = convertToMinutes(helpers.duration ? examSheet.cell(row, helpers.duration + 1).value() : undefined) || convertToMinutes(examSheet.cell(row, columns.duration).value());
     let aa = convertToMinutes(helpers.duration ? examSheet.cell(row, helpers.duration + 2).value() : undefined) || normal;
     if (/admin\s+break/i.test(remarks) && normal) aa = Math.round((normal * 1.25) / 5) * 5;
@@ -512,7 +536,6 @@ function ensureCombinedExamDatesSheet(workbook: any) {
   let examRows = 0;
   for (let row = 5; row <= usedLastRow(firstSheet); row++) {
     const sourceDate = clean(firstSheet.cell(row, columns.date).value());
-    const timeText = clean(firstSheet.cell(row, columns.time).value());
     const code = clean(firstSheet.cell(row, columns.code).value());
     const paperNo = clean(firstSheet.cell(row, columns.paperNo).value());
     const subjectName = clean(firstSheet.cell(row, columns.subjectName).value());
@@ -522,7 +545,7 @@ function ensureCombinedExamDatesSheet(workbook: any) {
     const existingAaMinutes = convertToMinutes(firstSheet.cell(row, durationStart + 2).value());
     const aaMinutes = existingAaMinutes || defaultAaMinutes(normalMinutes);
     if (columns.total) firstSheet.cell(row, columns.total).formula(`SUM(${columnName(columns.total - 4)}${row}:${columnName(columns.total - 1)}${row})`);
-    setText(firstSheet, row, durationStart, sessionFromTime(timeText));
+    setText(firstSheet, row, durationStart, sessionFromTime(firstSheet.cell(row, columns.time).value(), row));
     setText(firstSheet, row, durationStart + 1, normalMinutes);
     setText(firstSheet, row, durationStart + 2, aaMinutes);
     setText(firstSheet, row, durationStart + 3, "");
@@ -553,7 +576,7 @@ export async function createCombinedStepOneOutput(combinedTimetableBuffer: Buffe
   return createUnavailabilitySheet(normalized);
 }
 
-function setGridBase(sheet: any, lastColumn: number, labelColumn: number, firstGroupColumn: number, includeSummary: boolean, lastRow = 55) {
+function setGridBase(sheet: any, lastColumn: number, labelColumn: number, firstGroupColumn: number, includeSummary: boolean, lastRow: number) {
   const lastColumnName = columnName(lastColumn);
   sheet.range(`A1:${lastColumnName}${lastRow}`).style("fontFamily", "Aptos Narrow").style("fontSize", 11);
   sheet.column("A").width(24.66);
@@ -609,11 +632,8 @@ export async function createUnavailabilitySheet(examDatesBuffer: Buffer) {
   setText(unavailability, 5, 1, "Name");
   setText(unavailability, 5, 2, "Teaching Subject");
   setText(unavailability, 5, 3, "Teaching classes");
-  for (let row = 6; row <= 55; row++) {
-    setText(unavailability, row, 1, "");
-    setText(unavailability, row, 2, "");
-    setText(unavailability, row, 3, "");
-  }
+  // Pre-format space for 100 teachers. Step 2 reads every named row, including rows added below.
+  const templateLastRow = 105;
   groups.forEach((group, index) => {
     const column = 5 + index;
     setText(unavailability, 1, column, group.date);
@@ -621,30 +641,48 @@ export async function createUnavailabilitySheet(examDatesBuffer: Buffer) {
     setText(unavailability, 3, column, group.papers.join(", "));
     setText(unavailability, 4, column, joinDeduped(group.subjects));
   });
-  setGridBase(unavailability, lastColumn, 4, 5, false);
+  setGridBase(unavailability, lastColumn, 4, 5, false, templateLastRow);
   if (lastColumn >= 6) {
     for (let col = 6; col <= lastColumn; col++) unavailability.column(col).width(13);
   }
   [1, 2].forEach((row) => unavailability.row(row).height(19.2));
   unavailability.row(3).height(43.2);
   unavailability.row(4).height(57.6);
-  setFill(unavailability.range("A6:C55"), YELLOW);
-  applyBorder(unavailability.range("A6:C55"));
+  setFill(unavailability.range(`A6:C${templateLastRow}`), YELLOW);
+  applyBorder(unavailability.range(`A6:C${templateLastRow}`));
   if (lastColumn >= 5) {
     applyBorder(unavailability.range(`E1:${columnName(lastColumn)}4`));
-    setFill(unavailability.range(`E6:${columnName(lastColumn)}55`), YELLOW);
-    applyBorder(unavailability.range(`E6:${columnName(lastColumn)}55`));
+    setFill(unavailability.range(`E6:${columnName(lastColumn)}${templateLastRow}`), YELLOW);
+    applyBorder(unavailability.range(`E6:${columnName(lastColumn)}${templateLastRow}`));
   }
   return outputWorkbook(workbook);
 }
 
+// Keep this map explicit: a partial word match could block unrelated subjects.
+const SUBJECT_ALIASES: Record<string, string> = {
+  MATH: "MATHEMATICS", MATHS: "MATHEMATICS",
+  GP: "GENERAL PAPER", "ENGLISH GENERAL PAPER": "GENERAL PAPER",
+  LIT: "LITERATURE IN ENGLISH", LITERATURE: "LITERATURE IN ENGLISH",
+  "ENGLISH LITERATURE": "LITERATURE IN ENGLISH", "ENG LIT": "LITERATURE IN ENGLISH",
+  BIO: "BIOLOGY", CHEM: "CHEMISTRY", PHY: "PHYSICS", PHYS: "PHYSICS",
+  GEOG: "GEOGRAPHY", HIST: "HISTORY",
+  ECON: "ECONOMICS", ECONS: "ECONOMICS", PE: "PHYSICAL EDUCATION",
+  "F MATH": "FURTHER MATHEMATICS", "F MATHS": "FURTHER MATHEMATICS",
+  "FURTHER MATHS": "FURTHER MATHEMATICS", "FURTHER MATH": "FURTHER MATHEMATICS",
+  CL: "CHINESE LANGUAGE", ML: "MALAY LANGUAGE", TL: "TAMIL LANGUAGE",
+  CLL: "CHINESE LANGUAGE & LITERATURE", MLL: "MALAY LANGUAGE & LITERATURE",
+  TLL: "TAMIL LANGUAGE & LITERATURE", KI: "KNOWLEDGE & INQUIRY"
+};
+
 function normalizeSubject(value: string) {
-  return value.replace(/\s+/g, " ").trim().toUpperCase().replaceAll("H1 ", "").replaceAll("H2 ", "").replace("(REVISED)", "").replace(/\s+/g, " ").trim();
+  const key = value.toUpperCase().replace(/\./g, "").replace(/\(REVISED\)/g, "")
+    .replace(/\bH[123]\b/g, "").replace(/\bAND\b|&/g, " & ").replace(/\s+/g, " ").trim();
+  return SUBJECT_ALIASES[key] ?? key;
 }
 
 function subjectTokens(value: string) {
   const tokens = new Set<string>();
-  for (const part of value.split(",")) {
+  for (const part of value.split(/[,;/\n]+/)) {
     const norm = normalizeSubject(part);
     if (!norm || norm === "OTHERS" || norm === "OTHER") continue;
     tokens.add(norm);
@@ -653,12 +691,7 @@ function subjectTokens(value: string) {
 }
 
 function teachesSubject(inv: Invigilator, subject: string) {
-  for (const part of subject.split(",")) {
-    const norm = normalizeSubject(part);
-    if (norm && inv.subjectTokens.has(norm)) return true;
-    if ((norm === "PE" && inv.subjectTokens.has("PHYSICAL EDUCATION")) || (norm === "PHYSICAL EDUCATION" && inv.subjectTokens.has("PE"))) return true;
-  }
-  return false;
+  return subject.split(",").some(part => inv.subjectTokens.has(normalizeSubject(part)));
 }
 
 function getDoubleDays(inv: Invigilator) {
@@ -728,6 +761,33 @@ function lastNamedRow(sheet: any) {
   throw new Error(`No invigilators found in '${sheet.name()}'.`);
 }
 
+function setScheduleLegend(sheet: any) {
+  // Use the empty area above the summary. Keep all assignment addresses stable.
+  function label(row: number, from: number, to: number, text: string, color: string, ink = "FF172D2B") {
+    const range = sheet.range(`${columnName(from)}${row}:${columnName(to)}${row}`);
+    if (to > from) range.merged(true);
+    setFill(range, color);
+    range.style("horizontalAlignment", CENTER).style("verticalAlignment", CENTER)
+      .style("fontColor", { rgb: ink }).style("fontSize", 11).style("bold", true).style("wrapText", true);
+    setText(sheet, row, from, text);
+  }
+  const dark = "FF214840", white = "FFFFFFFF", pale = "FFEAF3EE";
+  label(1, 1, 11, "INVIGILATION DUTY SCHEDULE", dark, white);
+  label(2, 1, 2, "I = Normal duty", YELLOW);
+  label(2, 3, 6, "AA = Access arrangements / prompter", YELLOW);
+  label(2, 7, 8, "S = Standby", YELLOW);
+  label(2, 9, 11, "X = Unavailable", white);
+  label(3, 1, 3, "Red duty cell\nSubject clash", RED, BLACK);
+  label(3, 4, 7, "Pink paper code\nStaffing shortfall", ORANGE);
+  label(3, 8, 11, "Yellow duty cell\nAssigned duty", YELLOW);
+  label(4, 1, 3, "Teacher details", pale);
+  label(4, 4, 8, "Invigilation totals\nDuties and minutes include normal and AA only. Standby is counted separately.", pale);
+  label(4, 9, 11, "Session totals\nAM, PM and double-duty days include standby.", pale);
+  sheet.row(5).height(39);
+  sheet.range("A5:K5").style("verticalAlignment", CENTER).style("wrapText", true);
+  sheet.range("D5:K5").style("horizontalAlignment", CENTER);
+}
+
 function createScheduleSheet(workbook: any, unavailability: any) {
   const existing = workbook.sheet("Schedule");
   if (existing) workbook.deleteSheet(existing);
@@ -738,15 +798,14 @@ function createScheduleSheet(workbook: any, unavailability: any) {
   const lastColumn = 12 + Math.max(0, unavLast - unavFirst + 1);
   const lastTeacherRow = lastNamedRow(unavailability);
   const lastColumnName = columnName(lastColumn);
-  for (let row = 1; row <= 55; row++) for (let col = 1; col <= 3; col++) setText(schedule, row, col, unavailability.cell(row, col).value());
-  setText(schedule, 5, 4, "no. of normal invigilator session");
-  setText(schedule, 5, 5, "no. of AA invigilator session");
-  setText(schedule, 5, 6, "total no. of normal + AA duty");
-  setText(schedule, 5, 7, "no. of standby session");
-  setText(schedule, 5, 8, "total no. of minutes");
-  setText(schedule, 5, 9, "no. of AM session");
-  setText(schedule, 5, 10, "no. of PM session");
-  setText(schedule, 5, 11, "no. of days with double invigilation duty");
+  for (let row = 1; row <= lastTeacherRow; row++) {
+    for (let col = 1; col <= 3; col++) setText(schedule, row, col, unavailability.cell(row, col).value());
+  }
+  const headings = [
+    "Normal duties", "AA duties", "Total duties (I + AA)", "Standby duties",
+    "Duty minutes", "AM sessions", "PM sessions", "Double-duty days"
+  ];
+  headings.forEach((heading, i) => setText(schedule, 5, 4 + i, heading));
   setText(schedule, 1, 12, "Date");
   setText(schedule, 2, 12, "Session");
   setText(schedule, 3, 12, "Subject Code");
@@ -763,6 +822,7 @@ function createScheduleSheet(workbook: any, unavailability: any) {
   dutyGrid.style("horizontalAlignment", CENTER).style("verticalAlignment", CENTER);
   applyBorder(dutyGrid);
   applyBorder(schedule.range(`K1:${lastColumnName}4`));
+  setScheduleLegend(schedule);
   return schedule;
 }
 
@@ -1225,6 +1285,96 @@ function improveMinutesBySwap(invigilators: Invigilator[], paperByColumn: Map<nu
   }
 }
 
+// Use actual calendar days for consecutive runs, and exam-day positions for
+// gaps so a school holiday does not look like an unfair break.
+function examDayNumber(date: string) {
+  if (/^\d{5}(?:\.0+)?$/.test(date)) return Number(date);
+  const local = parseDate(date);
+  const ms = local
+    ? Date.UTC(local.getFullYear(), local.getMonth(), local.getDate())
+    : Date.parse(date);
+  return Math.floor(ms / 86400000) + 25569;
+}
+
+function spreadDutyDates(invigilators: Invigilator[], paperByColumn: Map<number, Paper>) {
+  const days = new Map<number, number>();
+  for (const paper of paperByColumn.values()) {
+    if (paper.required.I + paper.required.AA + paper.required.S > 0) {
+      days.set(paper.column, examDayNumber(paper.date));
+    }
+  }
+  const dates = [...new Set(days.values())].sort((a, b) => a - b);
+  if (dates.length < 3 || dates.some(day => !Number.isFinite(day))) return;
+  const rank = new Map(dates.map((day, i) => [day, i]));
+
+  function measure(columns: number[]) {
+    const unique = [...new Set(columns.map(c => days.get(c)!))].sort((a, b) => a - b);
+    const doubles = columns.length - unique.length;
+    let run = 0, longest = 0, penalty = 0;
+    for (let i = 0; i < unique.length; i++) {
+      run = i && unique[i] === unique[i - 1] + 1 ? run + 1 : 1;
+      longest = Math.max(longest, run);
+      penalty += 6 * (run - 1) ** 2;
+      if (i) penalty += (rank.get(unique[i])! - rank.get(unique[i - 1])! - 1) ** 2;
+    }
+    // Include the unused dates at both ends of a teacher's exam period.
+    if (unique.length > 1) {
+      penalty += rank.get(unique[0])! ** 2 + (dates.length - 1 - rank.get(unique[unique.length - 1])!) ** 2;
+    }
+    return { doubles, longest, penalty };
+  }
+
+  // Equal roles and durations keep each teacher's counts and minutes intact.
+  // Bound the search and accept only improvements that do not lengthen either run.
+  const rosters = invigilators.map(inv => [...inv.assignments.keys()]);
+  const scores = rosters.map(measure);
+  for (let pass = 0; pass < 4; pass++) {
+    let improved = false;
+    for (let i = 0; i < invigilators.length; i++) {
+      const a = invigilators[i];
+      for (let j = i + 1; j < invigilators.length; j++) {
+        const b = invigilators[j];
+        let bestGain = 0;
+        let best: { x: number; y: number; duty: Duty } | undefined;
+        for (const x of rosters[i]) {
+          const px = paperByColumn.get(x)!;
+          const duty = a.assignments.get(x)!;
+          if (!canAssign(b, px) || teachesSubject(b, px.subject)) continue;
+          for (const y of rosters[j]) {
+            const py = paperByColumn.get(y)!;
+            if (px.date === py.date || b.assignments.get(y) !== duty ||
+                dutyMinutes(px, duty) !== dutyMinutes(py, duty) ||
+                !canAssign(a, py) || teachesSubject(a, py.subject)) continue;
+            const nextA = measure(rosters[i].map(c => c === x ? y : c));
+            if (nextA.doubles > scores[i].doubles || nextA.longest > scores[i].longest) continue;
+            const nextB = measure(rosters[j].map(c => c === y ? x : c));
+            if (nextB.doubles > scores[j].doubles || nextB.longest > scores[j].longest) continue;
+            const gain = scores[i].penalty + scores[j].penalty - nextA.penalty - nextB.penalty;
+            if (gain > bestGain) {
+              bestGain = gain;
+              best = { x, y, duty };
+            }
+          }
+        }
+        if (!best) continue;
+        const { x, y, duty } = best;
+        const px = paperByColumn.get(x)!;
+        const py = paperByColumn.get(y)!;
+        removeAssignment(a, px, duty, paperByColumn);
+        removeAssignment(b, py, duty, paperByColumn);
+        addAssignment(a, py, duty);
+        addAssignment(b, px, duty);
+        for (const index of [i, j]) {
+          rosters[index] = [...invigilators[index].assignments.keys()];
+          scores[index] = measure(rosters[index]);
+        }
+        improved = true;
+      }
+    }
+    if (!improved) break;
+  }
+}
+
 function formulaTerms(terms: string[]) {
   return terms.length ? terms.join("+") : "0";
 }
@@ -1317,6 +1467,7 @@ export async function createDutyScheduleSheet(unavailabilityBuffer: Buffer) {
   rebalanceStandby(invigilators, papers, paperByColumn);
   improveStandbyDoubleDays(invigilators, paperByColumn);
   improveMinutesBySwap(invigilators, paperByColumn, targetMinutes);
+  spreadDutyDates(invigilators, paperByColumn);
   writeSchedule(schedule, papers, invigilators, shortages);
   return outputWorkbook(workbook);
 }
