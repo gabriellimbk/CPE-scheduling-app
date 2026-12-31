@@ -547,6 +547,47 @@ function warningLabel(sheet: any, address: string, value: string, fill: string, 
   sheet.cell(address.split(":")[0]).value(value);
 }
 
+type LegendEntry = [string, string, string?];
+
+// Keep the colour sample in A, a literal equals sign in B and the text in C.
+// Only the text spans additional columns, so it stays readable without widening the table.
+function writeLegend(sheet: any, row: number, entries: LegendEntry[], note = "") {
+  const ink = { rgb: "FF214840" };
+  setText(sheet, row, 1, "Legend");
+  sheet.cell(row, 1).style("bold", true).style("fontColor", ink).style("fontSize", 12);
+  sheet.row(row).height(note ? 40 : 25);
+  sheet.range("A" + row + ":J" + row).style("verticalAlignment", CENTER);
+  if (note) {
+    sheet.range("C" + row + ":J" + row).merged(true).style("wrapText", true).style("bold", true);
+    setText(sheet, row, 3, note);
+  }
+  entries.forEach(([code, text, colour], i) => {
+    const r = row + i + 1;
+    sheet.row(r).height(23);
+    const cells = sheet.range("A" + r + ":J" + r);
+    cells.style("verticalAlignment", CENTER).style("fontSize", 11);
+    if (colour) setFill(sheet.cell(r, 1), colour);
+    if (code) setText(sheet, r, 1, code);
+    sheet.range("A" + r + ":B" + r).style("horizontalAlignment", CENTER).style("bold", true);
+    setText(sheet, r, 2, "=");
+    sheet.range("C" + r + ":J" + r).merged(true).style("horizontalAlignment", "left").style("wrapText", true);
+    setText(sheet, r, 3, text);
+  });
+}
+
+const examLegend: LegendEntry[] = [
+  ["", "Missing exam date or duplicate subject code and paper number", TIMETABLE_ALERT],
+  ["", "Row containing a timetable error", CHECK_ROW],
+  ["", "Enter the number of invigilators required", YELLOW]
+];
+
+function lastExamDataRow(sheet: any, columns: ReturnType<typeof timetableColumns>) {
+  for (let r = usedLastRow(sheet); r >= 5; r--) {
+    if ([columns.date, columns.code, columns.paperNo, columns.subjectName].some(c => clean(sheet.cell(r, c).value()))) return r;
+  }
+  return 4;
+}
+
 function markTimetable(sheet: any, issues: ReturnType<typeof timetableIssues>) {
   const { columns, dates, duplicates, affected } = issues;
   if (!affected.size) return;
@@ -556,24 +597,9 @@ function markTimetable(sheet: any, issues: ReturnType<typeof timetableIssues>) {
   }
   const helpers = helperColumns(sheet);
   const lastInput = helpers.invigilators - 1;
-  // Keep the existing title text and row numbers. Split the two title bands
-  // only for the standard template, leaving custom school headings intact.
-  const standard = lastInput === 16 && sheet.range("A1:P1").merged() && sheet.range("A2:P2").merged();
-  for (const n of [1, 2]) {
-    if (standard) {
-      sheet.range("A" + n + ":P" + n).merged(false);
-      sheet.range("A" + n + ":F" + n).merged(true).style("wrapText", true).style("verticalAlignment", CENTER);
-    }
-    sheet.row(n).height(Math.max(30, sheet.row(n).height() || 0));
-  }
-  const start = standard ? 7 : helpers.invigilators;
-  const left = columnName(start);
-  const middle = columnName(start + 2);
-  const right = standard ? "P" : columnName(start + 7);
-  warningLabel(sheet, left + "1:" + middle + "1", "Missing exam date", TIMETABLE_ALERT);
-  warningLabel(sheet, left + "2:" + middle + "2", "Duplicate subject code and paper number", TIMETABLE_ALERT);
-  warningLabel(sheet, columnName(start + 3) + "1:" + right + "2",
-    affected.size + (affected.size === 1 ? " row to check. " : " rows to check. ") + REPEAT_STEP, CHECK_ROW, "FF632921");
+  const legendRow = lastExamDataRow(sheet, columns) + 2;
+  writeLegend(sheet, legendRow, examLegend,
+    affected.size + (affected.size === 1 ? " row to check. " : " rows to check. ") + REPEAT_STEP);
   function flag(row: number, column: number) {
     const cell = sheet.cell(row, column);
     setFill(cell, TIMETABLE_ALERT);
@@ -597,8 +623,26 @@ function clearTimetableWarnings(sheet: any) {
   const helpers = helperColumns(sheet);
   if (!helpers.invigilators || !helpers.duration) return;
   const start = sheet.cell("G1").value() === "Missing exam date" ? 7 : helpers.invigilators;
-  if (sheet.cell(1, start).value() !== "Missing exam date" ||
-      sheet.cell(2, start).value() !== "Duplicate subject code and paper number") return;
+  if (sheet.cell(1, start).value() === "Missing exam date" &&
+      sheet.cell(2, start).value() === "Duplicate subject code and paper number") {
+    clearLegacyLegend(sheet, start);
+  } else {
+    // Remove our footer before parsing a workbook submitted to Step 1 again.
+    const last = usedLastRow(sheet);
+    let legend = last;
+    while (legend >= 5 && !(sheet.cell(legend, 1).value() === "Legend" &&
+      sheet.cell(legend + 1, 2).value() === "=" && sheet.cell(legend + 1, 3).value() === examLegend[0][1])) legend--;
+    if (legend < 5) return;
+    for (let row = legend; row <= legend + examLegend.length; row++) {
+      sheet.range("C" + row + ":J" + row).merged(false);
+      sheet.range("A" + row + ":J" + row).clear();
+      setFill(sheet.cell(row, 1));
+    }
+  }
+  clearTimetableColours(sheet, helpers.duration);
+}
+
+function clearLegacyLegend(sheet: any, start: number) {
   const right = start === 7 ? "P" : columnName(start + 7);
   for (const area of [columnName(start) + "1:" + columnName(start + 2) + "1",
     columnName(start) + "2:" + columnName(start + 2) + "2", columnName(start + 3) + "1:" + right + "2"]) {
@@ -612,9 +656,12 @@ function clearTimetableWarnings(sheet: any) {
       sheet.range("A" + n + ":P" + n).merged(true);
     }
   }
+}
+
+function clearTimetableColours(sheet: any, durationColumn: number) {
   const last = usedLastRow(sheet);
   for (let r = 5; r <= last; r++) {
-    for (let c = 1; c <= helpers.duration + 2; c++) {
+    for (let c = 1; c <= durationColumn + 2; c++) {
       const cell = sheet.cell(r, c);
       const color = cell.style("fill")?.color?.rgb?.slice(-6);
       if (!color) continue;
@@ -678,7 +725,7 @@ function ensureCombinedExamDatesSheet(workbook: any) {
   }
 
   if (examRows === 0) throw new Error("No exam rows found in the combined examination timetable input.");
-  const lastExamRow = usedLastRow(firstSheet);
+  const lastExamRow = lastExamDataRow(firstSheet, columns);
   const invigilatorHeader = `${columnName(invigilatorStart)}3:${columnName(invigilatorStart + 2)}3`;
   const durationHeader = `${columnName(durationStart)}3:${columnName(durationStart + 2)}3`;
   firstSheet.range(invigilatorHeader).merged(true);
@@ -737,8 +784,8 @@ export async function createUnavailabilitySheet(examDatesBuffer: Buffer) {
     if (sheet) workbook.deleteSheet(sheet);
   }
   const issues = timetableIssues(examSheet);
-  markTimetable(examSheet, issues);
   const examRows = collectExamRows(examSheet);
+  markTimetable(examSheet, issues);
   const groups: Group[] = [];
   for (const exam of examRows) {
     let group = groups.find((item) => item.date === exam.date && item.session === exam.session);
@@ -899,8 +946,7 @@ function lastNamedRow(sheet: any) {
   throw new Error(`No invigilators found in '${sheet.name()}'.`);
 }
 
-function setScheduleLegend(sheet: any) {
-  // Use the empty area above the summary. Keep all assignment addresses stable.
+function setScheduleHeader(sheet: any) {
   function label(row: number, from: number, to: number, text: string, color: string, ink = "FF172D2B") {
     const range = sheet.range(`${columnName(from)}${row}:${columnName(to)}${row}`);
     if (to > from) range.merged(true);
@@ -910,14 +956,11 @@ function setScheduleLegend(sheet: any) {
     setText(sheet, row, from, text);
   }
   const dark = "FF214840", white = "FFFFFFFF", pale = "FFEAF3EE";
-  label(1, 1, 11, "INVIGILATION DUTY SCHEDULE", dark, white);
-  label(2, 1, 2, "I = Normal duty", YELLOW);
-  label(2, 3, 6, "AA = Access arrangements / prompter", YELLOW);
-  label(2, 7, 8, "S = Standby", YELLOW);
-  label(2, 9, 11, "X = Unavailable", white);
-  label(3, 1, 3, "Red duty cell\nSubject clash", RED, BLACK);
-  label(3, 4, 7, "Pink paper code\nStaffing shortfall", ORANGE);
-  label(3, 8, 11, "Yellow duty cell\nAssigned duty", YELLOW);
+  const title = sheet.range("A1:K3").merged(true);
+  setFill(title, dark);
+  title.style("horizontalAlignment", CENTER).style("verticalAlignment", CENTER)
+    .style("fontColor", { rgb: white }).style("fontSize", 18).style("bold", true);
+  setText(sheet, 1, 1, "INVIGILATION DUTY SCHEDULE");
   label(4, 1, 3, "Teacher details", pale);
   label(4, 4, 8, "Invigilation totals\nDuties and minutes include normal and AA only. Standby is counted separately.", pale);
   label(4, 9, 11, "Session totals\nAM, PM and double-duty days include standby.", pale);
@@ -960,7 +1003,7 @@ function createScheduleSheet(workbook: any, unavailability: any) {
   dutyGrid.style("horizontalAlignment", CENTER).style("verticalAlignment", CENTER);
   applyBorder(dutyGrid);
   applyBorder(schedule.range(`K1:${lastColumnName}4`));
-  setScheduleLegend(schedule);
+  setScheduleHeader(schedule);
   return schedule;
 }
 
@@ -1585,6 +1628,15 @@ function writeSchedule(schedule: any, papers: Paper[], invigilators: Invigilator
   const noteRow = lastRow + 2;
   setText(schedule, noteRow, 1, "Scheduling notes");
   setText(schedule, noteRow, 2, shortages.length === 0 ? "All grouped duty requirements filled." : shortages.map((item) => `${item.code} ${item.duty}: required ${item.required}, assigned ${item.assigned}`).join("; "));
+  writeLegend(schedule, noteRow + 1, [
+    ["", "Subject clash. The teacher teaches the subject being invigilated.", RED],
+    ["", "Staffing shortfall. Check the paper code in Scheduling notes.", ORANGE],
+    ["", "Assigned duty", YELLOW],
+    ["I", "Normal invigilation"],
+    ["AA", "Access arrangements or prompter duty"],
+    ["S", "Standby duty"],
+    ["X", "Teacher unavailable"]
+  ]);
 }
 
 export async function createDutyScheduleSheet(unavailabilityBuffer: Buffer) {
