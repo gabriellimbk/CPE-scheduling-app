@@ -532,8 +532,8 @@ function timetableIssues(sheet: any) {
   return { columns, dates, duplicates, affected: new Set([...dates, ...duplicates]) };
 }
 
-const DATE_ALERT = "FFAC2832";
-const PAPER_ALERT = "FF68358B";
+const TIMETABLE_ALERT = "FFAC2832";
+const LEGACY_PAPER_ALERT = "FF68358B"; // Clear old purple highlights when rerunning Step 1.
 const CHECK_ROW = "FFFFE1D9";
 const UNDATED = "Missing date";
 const CHECK_DATES = "Check highlighted rows on Exam Dates";
@@ -570,23 +570,23 @@ function markTimetable(sheet: any, issues: ReturnType<typeof timetableIssues>) {
   const left = columnName(start);
   const middle = columnName(start + 2);
   const right = standard ? "P" : columnName(start + 7);
-  warningLabel(sheet, left + "1:" + middle + "1", "Missing exam date", DATE_ALERT);
-  warningLabel(sheet, left + "2:" + middle + "2", "Duplicate subject code and paper number", PAPER_ALERT);
+  warningLabel(sheet, left + "1:" + middle + "1", "Missing exam date", TIMETABLE_ALERT);
+  warningLabel(sheet, left + "2:" + middle + "2", "Duplicate subject code and paper number", TIMETABLE_ALERT);
   warningLabel(sheet, columnName(start + 3) + "1:" + right + "2",
     affected.size + (affected.size === 1 ? " row to check. " : " rows to check. ") + REPEAT_STEP, CHECK_ROW, "FF632921");
-  function flag(row: number, column: number, color: string) {
+  function flag(row: number, column: number) {
     const cell = sheet.cell(row, column);
-    setFill(cell, color);
+    setFill(cell, TIMETABLE_ALERT);
     cell.style("fontColor", { rgb: "FFFFFFFF" }).style("bold", true);
   }
   for (const row of affected) {
     // Keep the three yellow staffing fields recognisable.
     setFill(sheet.range("A" + row + ":" + columnName(lastInput) + row), CHECK_ROW);
     setFill(sheet.range(columnName(helpers.duration) + row + ":" + columnName(helpers.duration + 2) + row), CHECK_ROW);
-    if (dates.has(row)) flag(row, columns.date, DATE_ALERT);
+    if (dates.has(row)) flag(row, columns.date);
     if (duplicates.has(row)) {
-      flag(row, columns.code, PAPER_ALERT);
-      flag(row, columns.paperNo, PAPER_ALERT);
+      flag(row, columns.code);
+      flag(row, columns.paperNo);
     }
   }
 }
@@ -619,7 +619,7 @@ function clearTimetableWarnings(sheet: any) {
       const color = cell.style("fill")?.color?.rgb?.slice(-6);
       if (!color) continue;
       if (color === CHECK_ROW.slice(-6)) setFill(cell);
-      if (color === DATE_ALERT.slice(-6) || color === PAPER_ALERT.slice(-6)) {
+      if (color === TIMETABLE_ALERT.slice(-6) || color === LEGACY_PAPER_ALERT.slice(-6)) {
         setFill(cell);
         cell.style("fontColor", { rgb: BLACK }).style("bold", false);
       }
@@ -770,12 +770,12 @@ export async function createUnavailabilitySheet(examDatesBuffer: Buffer) {
   });
   setGridBase(unavailability, lastColumn, 4, 5, false, templateLastRow);
   if (issues.affected.size) {
-    warningLabel(unavailability, "A1:C2", CHECK_DATES, DATE_ALERT);
+    warningLabel(unavailability, "A1:C2", CHECK_DATES, TIMETABLE_ALERT);
     warningLabel(unavailability, "A3:C4", REPEAT_STEP, CHECK_ROW, "FF632921");
     groups.forEach((group, index) => {
       if (group.date === UNDATED) {
         const cell = unavailability.cell(1, index + 5);
-        setFill(cell, DATE_ALERT);
+        setFill(cell, TIMETABLE_ALERT);
         cell.style("fontColor", { rgb: "FFFFFFFF" }).style("bold", true);
       }
     });
