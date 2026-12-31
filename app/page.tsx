@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useMemo, useState } from "react";
+import { FormEvent, useMemo, useRef, useState } from "react";
 
 type StepId = "step1" | "step3";
 
@@ -85,6 +85,61 @@ function getDownloadName(response: Response, fallback: string) {
   return match?.[1] ?? fallback;
 }
 
+function VideoGuide() {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const video = useRef<HTMLVideoElement>(null);
+
+  function openGuide() {
+    dialog.current?.showModal();
+    // The player controls remain available if the browser requires a second tap.
+    video.current?.play().catch(() => {});
+  }
+
+  return (
+    <>
+      <button className="guide-button" type="button" aria-haspopup="dialog" onClick={openGuide}>
+        <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="1.7" />
+          <path d="M10 7.5 17 12l-7 4.5z" fill="currentColor" />
+        </svg>
+        Watch video guide
+        <span>1:40</span>
+      </button>
+      <dialog
+        ref={dialog}
+        className="guide-dialog"
+        aria-labelledby="guide-title"
+        onClose={() => video.current?.pause()}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) dialog.current?.close();
+        }}
+      >
+        <div className="guide-header">
+          <h2 id="guide-title">CPE Scheduling App video guide</h2>
+          <button type="button" onClick={() => dialog.current?.close()} aria-label="Close video guide">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M5 5l14 14M5 19 19 5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+          </button>
+        </div>
+        <video
+          ref={video}
+          controls
+          playsInline
+          preload="none"
+          poster="/cpe-guide.jpg"
+          src="/cpe-guide.mp4"
+          aria-label="How to plan a fair invigilation schedule"
+        />
+        <div className="guide-footer">
+          <span>English captions included</span>
+          <a href="/cpe-guide.mp4" download="CPE Scheduling App.mp4">Download video</a>
+        </div>
+      </dialog>
+    </>
+  );
+}
+
 export default function Home() {
   const [statuses, setStatuses] = useState(initialStatus);
 
@@ -144,7 +199,10 @@ export default function Home() {
   return (
     <main>
       <section className="hero">
-        <h1>CPE Scheduling App</h1>
+        <div className="hero-heading">
+          <h1>CPE Scheduling App</h1>
+          <VideoGuide />
+        </div>
         <p className="lead">
           Upload the Examination Timetable, prepare teacher availability, then generate the duty schedule.
         </p>
