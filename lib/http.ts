@@ -1,14 +1,6 @@
 import { NextResponse } from "next/server";
-import { TimetableValidationError } from "./cpe";
 
-export function badRequest(message: string | TimetableValidationError) {
-  if (message instanceof TimetableValidationError) {
-    return NextResponse.json({
-      error: message.message,
-      issues: message.issues,
-      report: message.report.toString("base64")
-    }, { status: 422, headers: { "Cache-Control": "no-store" } });
-  }
+export function badRequest(message: string) {
   return NextResponse.json({ error: message }, { status: 400 });
 }
 
@@ -37,7 +29,6 @@ export function excelDownload(buffer: Buffer, filename: string) {
 }
 
 export function friendlyError(error: unknown, fallback: string) {
-  if (error instanceof TimetableValidationError) return error;
   const message = error instanceof Error ? error.message : fallback;
   if (
     message.includes("end of central directory") ||

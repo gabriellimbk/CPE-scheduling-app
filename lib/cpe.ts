@@ -496,40 +496,22 @@ function collectExamRows(examSheet: any) {
     const normal = convertToMinutes(helpers.duration ? examSheet.cell(row, helpers.duration + 1).value() : undefined) || convertToMinutes(examSheet.cell(row, columns.duration).value());
     let aa = convertToMinutes(helpers.duration ? examSheet.cell(row, helpers.duration + 2).value() : undefined) || normal;
     if (/admin\s+break/i.test(remarks) && normal) aa = Math.round((normal * 1.25) / 5) * 5;
-    if (!sourceDate || !paper || !session) continue;
-    rows.push({ date: sourceDate, session, paper, subjectName, normal, aa });
+    // An undated paper stays visible in Step 1 but is never scheduled.
+    rows.push({ date: sourceDate || UNDATED, session, paper, subjectName, normal, aa });
   }
   if (rows.length === 0) throw new Error("No usable exam rows found.");
   return rows;
 }
 
-type TimetableIssue = {
-  row: number;
-  subject: string;
-  paper: string;
-  missingDate: string;
-  duplicateCells: string;
-  message: string;
-};
-
-export class TimetableValidationError extends Error {
-  constructor(readonly issues: TimetableIssue[], readonly report: Buffer) {
-    super(issues.length + (issues.length === 1 ? " row needs" : " rows need") +
-      " correction. Fix the original timetable in Excel, save it and upload it again in Step 1.");
-  }
-}
-
-const ERROR_SHEET = "Timetable errors";
-
 function paperKeyPart(value: string) {
   return value.toUpperCase().replace(/^0+(?=\d+$)/, "");
 }
 
-async function validateTimetable(sheet: any) {
+function timetableIssues(sheet: any) {
   const columns = timetableColumns(sheet);
   const dates = new Set<number>();
   const groups = new Map<string, number[]>();
-  const duplicateGroups = new Map<number, string>();
+  const duplicates = new Set<number>();
   const last = usedLastRow(sheet);
   for (let row = 5; row <= last; row++) {
     const code = clean(sheet.cell(row, columns.code).value());
@@ -545,98 +527,103 @@ async function validateTimetable(sheet: any) {
     groups.set(key, rows);
   }
   for (const rows of groups.values()) {
-    if (rows.length < 2) continue;
-    const refs = rows.length <= 10 ? rows.join(", ") : rows.slice(0, 8).join(", ") + " and " + (rows.length - 8) + " more";
-    for (const row of rows) duplicateGroups.set(row, refs);
+    if (rows.length > 1) for (const row of rows) duplicates.add(row);
   }
-  const affected = [...new Set([...dates, ...duplicateGroups.keys()])].sort((a, b) => a - b);
-  if (!affected.length) return;
-  const issues = affected.map(row => {
-    const code = clean(sheet.cell(row, columns.code).value());
-    const paperNo = clean(sheet.cell(row, columns.paperNo).value());
-    const missingDate = dates.has(row) ? columnName(columns.date) + row : "";
-    const duplicateCells = duplicateGroups.has(row)
-      ? columnName(columns.code) + row + " and " + columnName(columns.paperNo) + row : "";
-    const errors = [];
-    if (missingDate) errors.push("Missing exam date in " + missingDate + ".");
-    if (duplicateCells) errors.push("Duplicate subject code and paper number in rows " +
-      duplicateGroups.get(row) + ". Check " + duplicateCells + ".");
-    return {
-      row, subject: clean(sheet.cell(row, columns.subjectName).value()),
-      paper: [code, paperNo].filter(Boolean).join("/"),
-      missingDate, duplicateCells, message: errors.join(" ")
-    };
-  });
-  throw new TimetableValidationError(issues, await timetableErrorReport(sheet, columns, issues));
+  return { columns, dates, duplicates, affected: new Set([...dates, ...duplicates]) };
 }
 
-// Build a separate report from values only. Never carry formulas, schedule tabs
-// or teacher availability into the report, or change the original workbook.
-async function timetableErrorReport(source: any, columns: ReturnType<typeof timetableColumns>, issues: TimetableIssue[]) {
-  const book = await XlsxPopulate.fromBlankAsync();
-  const report = book.sheet(0).name(ERROR_SHEET);
-  const end = columns.ecEnd || (helperColumns(source).invigilators || usedLastColumn(source) + 1) - 1;
-  const last = columnName(end + 2);
-  const body = report.range("A4:" + last + (issues.length + 4));
-  body.style("fontSize", 11).style("wrapText", true).style("verticalAlignment", CENTER);
-  report.column(1).width(13);
-  report.column(2).width(51);
-  for (const [row, text] of [
-    [1, "Timetable errors  |  " + issues.length + (issues.length === 1 ? " row to check" : " rows to check")],
-    [2, "Correct the original timetable and upload it again in Step 1. This report cannot be used for scheduling."],
-    [3, "Row and cell references refer to the original sheet. Check the dark red cells in each highlighted row."]
-  ] as const) {
-    const band = report.range("A" + row + ":H" + row).merged(true);
-    setFill(band, row === 1 ? "FF65351F" : "FFFFF1DC");
-    band.style("fontColor", { rgb: row === 1 ? "FFFFFFFF" : "FF533623" })
-      .style("fontSize", row === 1 ? 15 : 11).style("bold", row === 1)
-      .style("verticalAlignment", CENTER).style("wrapText", true);
-    report.row(row).height(row === 1 ? 34 : 28);
-    setText(report, row, 1, text);
+const DATE_ALERT = "FFAC2832";
+const PAPER_ALERT = "FF68358B";
+const CHECK_ROW = "FFFFE1D9";
+const UNDATED = "Missing date";
+const CHECK_DATES = "Check highlighted rows on Exam Dates";
+const REPEAT_STEP = "Correct the original timetable and run Step 1 again before entering teacher availability.";
+
+function warningLabel(sheet: any, address: string, value: string, fill: string, ink = "FFFFFFFF") {
+  const range = sheet.range(address).merged(true);
+  setFill(range, fill);
+  range.style("bold", true).style("fontSize", 10).style("fontColor", { rgb: ink })
+    .style("horizontalAlignment", CENTER).style("verticalAlignment", CENTER).style("wrapText", true);
+  sheet.cell(address.split(":")[0]).value(value);
+}
+
+function markTimetable(sheet: any, issues: ReturnType<typeof timetableIssues>) {
+  const { columns, dates, duplicates, affected } = issues;
+  if (!affected.size) return;
+  // Keep the highlighted identifiers and their wrapped headings readable.
+  for (const col of [columns.code, columns.paperNo]) {
+    sheet.column(col).width(Math.max(sheet.column(col).width() || 0, 11));
   }
-  const header = report.range("A4:" + last + "4");
-  setFill(header, "FF543C30");
-  header.style("fontColor", { rgb: "FFFFFFFF" }).style("bold", true);
-  report.row(4).height(42);
-  setText(report, 4, 1, "Excel row");
-  setText(report, 4, 2, "What to fix");
-  for (let col = 1; col <= end; col++) {
-    report.column(col + 2).width(col === columns.subjectName || col === columns.remarks ? 32 : 17);
-    const label = clean(source.cell(4, col).value()) || clean(source.cell(3, col).value());
-    setText(report, 4, col + 2, columnName(col) + "  " + label);
+  const helpers = helperColumns(sheet);
+  const lastInput = helpers.invigilators - 1;
+  // Keep the existing title text and row numbers. Split the two title bands
+  // only for the standard template, leaving custom school headings intact.
+  const standard = lastInput === 16 && sheet.range("A1:P1").merged() && sheet.range("A2:P2").merged();
+  for (const n of [1, 2]) {
+    if (standard) {
+      sheet.range("A" + n + ":P" + n).merged(false);
+      sheet.range("A" + n + ":F" + n).merged(true).style("wrapText", true).style("verticalAlignment", CENTER);
+    }
+    sheet.row(n).height(Math.max(30, sheet.row(n).height() || 0));
   }
-  issues.forEach((issue, i) => {
-    const dest = i + 5;
-    const band = report.range("A" + dest + ":" + last + dest);
-    setFill(band, i % 2 ? "FFFFE8E2" : "FFFFDAD1");
-    report.row(dest).height(Math.max(64, Math.ceil(issue.message.length / 38) * 18 + 12));
-    setText(report, dest, 1, issue.row);
-    report.cell(dest, 1).style("bold", true).style("horizontalAlignment", CENTER);
-    setText(report, dest, 2, issue.message);
-    for (let col = 1; col <= end; col++) {
-      const from = source.cell(issue.row, col);
-      const cell = report.cell(dest, col + 2);
-      const value = from.value();
-      if (typeof value === "number") {
-        cell.value(value).style("numberFormat", from.style("numberFormat") || "General");
-      } else {
-        cell.value(clean(value));
-      }
-      if ((issue.missingDate && col === columns.date) ||
-          (issue.duplicateCells && (col === columns.code || col === columns.paperNo))) {
-        if (col === columns.date) cell.value("Missing date");
-        setFill(cell, "FF9A2828");
-        cell.style("fontColor", { rgb: "FFFFFFFF" }).style("bold", true);
+  const start = standard ? 7 : helpers.invigilators;
+  const left = columnName(start);
+  const middle = columnName(start + 2);
+  const right = standard ? "P" : columnName(start + 7);
+  warningLabel(sheet, left + "1:" + middle + "1", "Missing exam date", DATE_ALERT);
+  warningLabel(sheet, left + "2:" + middle + "2", "Duplicate subject code and paper number", PAPER_ALERT);
+  warningLabel(sheet, columnName(start + 3) + "1:" + right + "2",
+    affected.size + (affected.size === 1 ? " row to check. " : " rows to check. ") + REPEAT_STEP, CHECK_ROW, "FF632921");
+  function flag(row: number, column: number, color: string) {
+    const cell = sheet.cell(row, column);
+    setFill(cell, color);
+    cell.style("fontColor", { rgb: "FFFFFFFF" }).style("bold", true);
+  }
+  for (const row of affected) {
+    // Keep the three yellow staffing fields recognisable.
+    setFill(sheet.range("A" + row + ":" + columnName(lastInput) + row), CHECK_ROW);
+    setFill(sheet.range(columnName(helpers.duration) + row + ":" + columnName(helpers.duration + 2) + row), CHECK_ROW);
+    if (dates.has(row)) flag(row, columns.date, DATE_ALERT);
+    if (duplicates.has(row)) {
+      flag(row, columns.code, PAPER_ALERT);
+      flag(row, columns.paperNo, PAPER_ALERT);
+    }
+  }
+}
+
+// Allow a corrected Step 1 file to be submitted to Step 1 again. Remove only
+// our warning colours and bands before rebuilding the session columns.
+function clearTimetableWarnings(sheet: any) {
+  const helpers = helperColumns(sheet);
+  if (!helpers.invigilators || !helpers.duration) return;
+  const start = sheet.cell("G1").value() === "Missing exam date" ? 7 : helpers.invigilators;
+  if (sheet.cell(1, start).value() !== "Missing exam date" ||
+      sheet.cell(2, start).value() !== "Duplicate subject code and paper number") return;
+  const right = start === 7 ? "P" : columnName(start + 7);
+  for (const area of [columnName(start) + "1:" + columnName(start + 2) + "1",
+    columnName(start) + "2:" + columnName(start + 2) + "2", columnName(start + 3) + "1:" + right + "2"]) {
+    const band = sheet.range(area);
+    band.merged(false).clear();
+    setFill(band);
+  }
+  if (start === 7) {
+    for (const n of [1, 2]) {
+      sheet.range("A" + n + ":F" + n).merged(false);
+      sheet.range("A" + n + ":P" + n).merged(true);
+    }
+  }
+  const last = usedLastRow(sheet);
+  for (let r = 5; r <= last; r++) {
+    for (let c = 1; c <= helpers.duration + 2; c++) {
+      const cell = sheet.cell(r, c);
+      const color = cell.style("fill")?.color?.rgb?.slice(-6);
+      if (!color) continue;
+      if (color === CHECK_ROW.slice(-6)) setFill(cell);
+      if (color === DATE_ALERT.slice(-6) || color === PAPER_ALERT.slice(-6)) {
+        setFill(cell);
+        cell.style("fontColor", { rgb: BLACK }).style("bold", false);
       }
     }
-  });
-  report.freezePanes(2, 4);
-  return outputWorkbook(book);
-}
-
-function rejectErrorReport(workbook: any) {
-  if (workbook.sheet(0).name() === ERROR_SHEET && !workbook.sheet("Exam Dates")) {
-    throw new Error("This is an error report. Correct the original timetable and upload it again in Step 1.");
   }
 }
 
@@ -708,8 +695,7 @@ function ensureCombinedExamDatesSheet(workbook: any) {
 
 export async function createCombinedStepOneOutput(combinedTimetableBuffer: Buffer) {
   const workbook = await XlsxPopulate.fromDataAsync(combinedTimetableBuffer);
-  rejectErrorReport(workbook);
-  await validateTimetable(workbook.sheet(0));
+  clearTimetableWarnings(workbook.sheet(0));
   ensureCombinedExamDatesSheet(workbook);
   const normalized = await outputWorkbook(workbook);
   return createUnavailabilitySheet(normalized);
@@ -750,6 +736,8 @@ export async function createUnavailabilitySheet(examDatesBuffer: Buffer) {
     const sheet = workbook.sheet(name);
     if (sheet) workbook.deleteSheet(sheet);
   }
+  const issues = timetableIssues(examSheet);
+  markTimetable(examSheet, issues);
   const examRows = collectExamRows(examSheet);
   const groups: Group[] = [];
   for (const exam of examRows) {
@@ -781,6 +769,17 @@ export async function createUnavailabilitySheet(examDatesBuffer: Buffer) {
     setText(unavailability, 4, column, joinDeduped(group.subjects));
   });
   setGridBase(unavailability, lastColumn, 4, 5, false, templateLastRow);
+  if (issues.affected.size) {
+    warningLabel(unavailability, "A1:C2", CHECK_DATES, DATE_ALERT);
+    warningLabel(unavailability, "A3:C4", REPEAT_STEP, CHECK_ROW, "FF632921");
+    groups.forEach((group, index) => {
+      if (group.date === UNDATED) {
+        const cell = unavailability.cell(1, index + 5);
+        setFill(cell, DATE_ALERT);
+        cell.style("fontColor", { rgb: "FFFFFFFF" }).style("bold", true);
+      }
+    });
+  }
   if (lastColumn >= 6) {
     for (let col = 6; col <= lastColumn; col++) unavailability.column(col).width(13);
   }
@@ -1590,11 +1589,14 @@ function writeSchedule(schedule: any, papers: Paper[], invigilators: Invigilator
 
 export async function createDutyScheduleSheet(unavailabilityBuffer: Buffer) {
   const workbook = await XlsxPopulate.fromDataAsync(unavailabilityBuffer);
-  rejectErrorReport(workbook);
   const examDates = workbook.sheet("Exam Dates");
   const unavailability = workbook.sheet("Unavailability");
   if (!examDates || !unavailability) throw new Error("Workbook must contain Exam Dates and Unavailability sheets.");
-  await validateTimetable(examDates);
+  // The availability grid is a snapshot. Editing a flagged date or code in
+  // Exam Dates alone would leave its old session and blocked dates in place.
+  if (unavailability.cell("A1").value() === CHECK_DATES || timetableIssues(examDates).affected.size) {
+    throw new Error("Check Exam Dates for missing dates or duplicate papers. " + REPEAT_STEP);
+  }
   const schedule = createScheduleSheet(workbook, unavailability);
   const papers = collectPapers(examDates, schedule, unavailability);
   const invigilators = collectInvigilators(schedule, unavailability);
