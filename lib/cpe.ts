@@ -590,6 +590,16 @@ function lastExamDataRow(sheet: any, columns: ReturnType<typeof timetableColumns
   return columns.detail;
 }
 
+// Some iEXAMS files specify a border ID without applyBorder. When the
+// formatting library edits a fill it can drop those edges. Keep any custom
+// sides that survive and restore only missing lines on the paper grid.
+function restorePaperBorders(cell: any) {
+  const borders = cell.style("border");
+  for (const side of ["left", "right", "top", "bottom"]) {
+    if (!borders[side]?.style) cell.style(side + "BorderStyle", "thin");
+  }
+}
+
 function markTimetable(sheet: any, issues: ReturnType<typeof timetableIssues>) {
   const { columns, dates, duplicates, affected } = issues;
   if (!affected.size) return;
@@ -616,6 +626,7 @@ function markTimetable(sheet: any, issues: ReturnType<typeof timetableIssues>) {
       flag(row, columns.code);
       flag(row, columns.paperNo);
     }
+    for (let col = 1; col <= lastInput; col++) restorePaperBorders(sheet.cell(row, col));
   }
 }
 
@@ -647,7 +658,7 @@ function clearTimetableWarnings(sheet: any) {
       setFill(sheet.cell(row, 1));
     }
   }
-  clearTimetableColours(sheet, helpers.duration, columns.firstPaper);
+  clearTimetableColours(sheet, helpers.duration, columns.firstPaper, lastExamDataRow(sheet, columns));
 }
 
 function clearLegacyLegend(sheet: any, start: number) {
@@ -666,12 +677,12 @@ function clearLegacyLegend(sheet: any, start: number) {
   }
 }
 
-function clearTimetableColours(sheet: any, durationColumn: number, firstPaper: number) {
-  const last = usedLastRow(sheet);
+function clearTimetableColours(sheet: any, durationColumn: number, firstPaper: number, last: number) {
   for (let r = firstPaper; r <= last; r++) {
     for (let c = 1; c <= durationColumn + 2; c++) {
       const cell = sheet.cell(r, c);
       const color = cell.style("fill")?.color?.rgb?.slice(-6);
+      restorePaperBorders(cell);
       if (!color) continue;
       if (color === CHECK_ROW.slice(-6)) setFill(cell);
       if (color === TIMETABLE_ALERT.slice(-6) || color === LEGACY_PAPER_ALERT.slice(-6)) {
