@@ -4,28 +4,7 @@ import { FormEvent, useMemo, useRef, useState } from "react";
 
 type StepId = "step1" | "step3";
 
-type UploadField = {
-  name: string;
-  label: string;
-  accept: string;
-  helper: string;
-};
-
-type WorkflowStep = {
-  id: StepId;
-  number: string;
-  title: string;
-  subtitle: string;
-  endpoint: string;
-  outputName: string;
-  buttonText: string;
-  fields: UploadField[];
-  after: string[];
-  sampleHref: string;
-  sampleText: string;
-};
-
-const steps: WorkflowStep[] = [
+const steps = [
   {
     id: "step1",
     number: "1",
@@ -34,17 +13,10 @@ const steps: WorkflowStep[] = [
     endpoint: "/api/step1",
     outputName: "Examination Timetable - Step 1 output.xlsx",
     buttonText: "Create Step 1 Output",
-    fields: [
-      {
-        name: "combinedTimetable",
-        label: "Examination Timetable input",
-        accept: ".xlsx",
-        helper: "Use the Examination Timetable workbook."
-      }
-    ],
-    after: ["Download the generated Excel file.", "Fill in invigilator requirements, teacher details, and X marks before running Step 2."],
+    field: "combinedTimetable",
+    label: "Examination Timetable input",
     sampleHref: "/samples/Combined - EXAMINATION TIMETABLE - output.xlsx",
-    sampleText: "This is a sample Step 1 output"
+    sampleText: "Sample Step 1 output"
   },
   {
     id: "step3",
@@ -54,19 +26,13 @@ const steps: WorkflowStep[] = [
     endpoint: "/api/step3",
     outputName: "Duty Schedule.xlsx",
     buttonText: "Create Duty Schedule Sheet",
-    fields: [
-      {
-        name: "unavailabilityWorkbook",
-        label: "Completed Step 1 output",
-        accept: ".xlsx",
-        helper: "Use the Step 1 output after completing the yellow fields."
-      }
-    ],
-    after: ["Download and inspect the final schedule.", "Summary totals are formula-based so manual edits can still update counts."],
+    field: "unavailabilityWorkbook",
+    label: "Completed Step 1 output",
     sampleHref: "/samples/Sample output - after Step 2.xlsx",
-    sampleText: "This is a sample Step 2 output"
+    sampleText: "Sample Step 2 output"
   }
-];
+] as const;
+type WorkflowStep = (typeof steps)[number];
 
 type StepStatus = {
   busy: boolean;
@@ -85,6 +51,28 @@ function getDownloadName(response: Response, fallback: string) {
   return match?.[1] ?? fallback;
 }
 
+const downloadIcon = <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></svg>;
+const fileIcon = <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2H6a2 2 0 0 0-2 2v16q0 2 2 2h12q2 0 2-2V9zM13 2v7h7M8 13h8v5H8zM12 13v5M8 15.5h8"/></svg>;
+
+function SelectionCriteria() {
+  const criteria = [
+    "No subject clashes", "Same total normal + AA duty", "Same AA duty",
+    "Fewer double-duty days", "Same standby duty", "Same total minutes"
+  ];
+  return (
+    <details>
+      <summary>
+        <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h8m4 0h6M3 12h3m4 0h11M3 18h11m4 0h3"/><circle cx="13" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="18" r="2"/></svg>How Invigilators Are Selected</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </summary>
+      <p>The schedule first avoids subject clashes and teacher unavailability. It then balances total normal plus AA duties, AA duties, days with double invigilation duty, standby duties, and finally total minutes.</p>
+      <ul className="criteria">
+        {criteria.map(label => <li key={label}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 12 5 5 11-11"/></svg>{label}</li>)}
+      </ul>
+    </details>
+  );
+}
+
 function VideoGuide() {
   const dialog = useRef<HTMLDialogElement>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -97,13 +85,13 @@ function VideoGuide() {
 
   return (
     <>
-      <button className="guide-button" type="button" aria-haspopup="dialog" onClick={openGuide}>
+      <button className="guide" aria-label="Watch video guide" type="button" aria-haspopup="dialog" onClick={openGuide}>
         <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="1.7" />
           <path d="M10 7.5 17 12l-7 4.5z" fill="currentColor" />
         </svg>
-        Watch video guide
-        <span>1:40</span>
+        <span><span className="wide">Watch v</span><span className="short">V</span>ideo guide</span>
+        <span className="duration">1:40</span>
       </button>
       <dialog
         ref={dialog}
@@ -128,12 +116,12 @@ function VideoGuide() {
           playsInline
           preload="none"
           poster="/cpe-guide.jpg"
-          src="/cpe-guide.mp4"
+          src="/cpe-guide.mp4?v=steps"
           aria-label="How to plan a fair invigilation schedule"
         />
         <div className="guide-footer">
           <span>English captions included</span>
-          <a href="/cpe-guide.mp4" download="CPE Scheduling App.mp4">Download video</a>
+          <a href="/cpe-guide.mp4?v=steps" download="CPE Scheduling App.mp4">Download video</a>
         </div>
       </dialog>
     </>
@@ -142,6 +130,9 @@ function VideoGuide() {
 
 export default function Home() {
   const [statuses, setStatuses] = useState(initialStatus);
+
+  const [fileNames, setFileNames] = useState<Record<StepId, string>>({ step1: "", step3: "" });
+  const [dragging, setDragging] = useState<StepId | null>(null);
 
   const year = useMemo(() => new Date().getFullYear(), []);
 
@@ -178,7 +169,7 @@ export default function Home() {
       document.body.appendChild(link);
       link.click();
       link.remove();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
 
       setStatuses((current) => ({
         ...current,
@@ -197,100 +188,99 @@ export default function Home() {
   }
 
   return (
-    <main>
-      <section className="hero">
-        <div className="hero-heading">
-          <h1>CPE Scheduling App</h1>
+    <>
+      <header>
+        <div className="mast">
+          <div className="brand">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="18" rx="4"/><path d="M7 2v4m10-4v4M2 10h20M8 16l3 3 5-6"/></svg>
+            <h1>CPE Scheduling App</h1>
+          </div>
           <VideoGuide />
         </div>
-        <p className="lead">
-          Upload the Examination Timetable, prepare teacher availability, then generate the duty schedule.
-        </p>
-      </section>
-
-      <section className="before">
-        <h2>Before You Start</h2>
-        <p>Get the Examination Timetable workbook ready before starting. Delete any irrelevant examination paper rows before uploading.</p>
-        <div className="sample-row" aria-label="Sample input file">
-          <a href="/samples/Combined - EXAMINATION TIMETABLE - Input.xlsx">This is a sample Examination Timetable Input</a>
-        </div>
-      </section>
-
-      <section className="workflow" aria-label="Main workflow">
-        <div className="section-heading">
-          <p className="eyebrow">Main Workflow</p>
-          <h2>Run The Two Steps</h2>
-        </div>
-
-        {steps.map((step) => {
-          const status = statuses[step.id];
-          return (
-            <article className="step-card" key={step.id}>
-              <div className="step-head">
-                <div className="step-number">{step.number}</div>
-                <div>
-                  <h3>{step.title}</h3>
-                  <p>{step.subtitle}</p>
+      </header>
+      <main>
+        <section className="pre">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5H6q-2 0-2 2v13q0 2 2 2h12q2 0 2-2V7q0-2-2-2h-2M9 3h6v4H9zM8 14l3 3 5-6"/></svg>
+          <div className="blurb">
+            <h3>Before You Start</h3>
+            <p>Get the Examination Timetable workbook ready before starting. Delete any irrelevant examination paper rows before uploading.</p>
+          </div>
+          <a download href="/samples/Combined - EXAMINATION TIMETABLE - Input.xlsx">
+            {downloadIcon} Sample timetable input
+          </a>
+        </section>
+        <section className="cards" aria-label="Main workflow">
+          {steps.map(step => {
+            const { id, number } = step;
+            const status = statuses[id];
+            const fileName = fileNames[id];
+            return (
+              <article key={id} className="card" aria-labelledby={`label-${number} title-${number}`}>
+                <div className="bar">
+                  <span id={`label-${number}`} className="step">Step {number}</span>
+                  <a download href={step.sampleHref}>{downloadIcon} {step.sampleText}</a>
                 </div>
-              </div>
-
-              <form className="upload-panel" onSubmit={(event) => handleSubmit(event, step)}>
-                {step.fields.map((field) => (
-                  <label className="file-field" key={field.name}>
-                    <span>{field.label}</span>
-                    <input name={field.name} type="file" accept={field.accept} required />
-                    <small>{field.helper}</small>
+                <div className="intro">
+                  <h2 id={`title-${number}`}>{step.title}</h2>
+                  <p className="sub">{step.subtitle}</p>
+                </div>
+                <form onSubmit={event => handleSubmit(event, step)} aria-busy={status.busy}>
+                  <label className={dragging === id ? "drop on" : "drop"}>
+                    {fileIcon}
+                    <span>
+                      <b>{fileName || step.label}</b>
+                      <small>
+                        <em>{fileName ? "Change file" : "Choose file"}</em>
+                        <span className="desktop"> or drop it here</span> &nbsp;·&nbsp; .xlsx
+                      </small>
+                    </span>
+                    <input
+                      type="file" required accept=".xlsx" name={step.field}
+                      aria-label={step.label} disabled={status.busy}
+                      onDragEnter={() => setDragging(id)}
+                      onDragLeave={() => setDragging(null)}
+                      onDrop={() => setDragging(null)}
+                      onChange={event => {
+                        const input = event.currentTarget;
+                        const name = input.files?.[0]?.name ?? "";
+                        const invalid = name && !/\.xlsx$/i.test(name);
+                        const error = invalid ? "Please choose an .xlsx workbook." : "";
+                        input.setCustomValidity(error);
+                        setFileNames(current => ({ ...current, [id]: name }));
+                        setStatuses(current => ({
+                          ...current,
+                          [id]: error ? { busy: false, kind: "error", message: error } : initialStatus[id]
+                        }));
+                      }}
+                    />
                   </label>
-                ))}
-                <button type="submit" disabled={status.busy}>
-                  {status.busy ? "Processing..." : step.buttonText}
-                </button>
-                {status.busy ? (
-                  <div className="progress-wrap" role="progressbar" aria-label={`${step.title} progress`}>
-                    <div className="progress-bar" />
-                  </div>
-                ) : null}
-                {status.message ? (
-                  <p className={`status ${status.kind}`}>{status.message}</p>
-                ) : null}
-              </form>
-
-              <div className="step-grid">
-                <div>
-                  <h4>After This Step</h4>
-                  <ul>
-                    {step.after.map((item) => (
-                      <li key={item}>{item}</li>
-                    ))}
-                  </ul>
-                  <a className="sample-link" href={step.sampleHref}>{step.sampleText}</a>
+                  <button type="submit" disabled={status.busy}>
+                    {status.busy ? "Processing..." : step.buttonText}
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg>
+                  </button>
+                  {status.busy && <progress aria-label={step.title} />}
+                  {status.message && <p role="status" className={`status ${status.kind}`}>{status.message}</p>}
+                </form>
+                <div className="after">
+                  {id === "step1" ? (
+                    <>
+                      {fileIcon}
+                      <p><b>Before Step 2</b> &nbsp; Download the workbook. Fill in the <mark>yellow fields</mark> with invigilator requirements, teacher details and X marks for unavailability.</p>
+                    </>
+                  ) : (
+                    <>
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="m8 12 3 3 5-6"/></svg>
+                      <p><b>After Step 2</b> &nbsp; Download and inspect the final schedule. Summary totals are formula-based so manual edits can still update counts.</p>
+                    </>
+                  )}
                 </div>
-              </div>
-            </article>
-          );
-        })}
-      </section>
-
-      <section className="logic">
-        <h2>How Invigilators Are Selected</h2>
-        <p>
-          The schedule first avoids subject clashes and teacher unavailability. It then balances total normal plus AA duties,
-          AA duties, days with double invigilation duty, standby duties, and finally total minutes.
-        </p>
-        <div className="logic-grid">
-          <div>No subject clashes</div>
-          <div>Same total normal + AA duty</div>
-          <div>Same AA duty</div>
-          <div>Fewer double-duty days</div>
-          <div>Same standby duty</div>
-          <div>Same total minutes</div>
-        </div>
-      </section>
-
-      <footer>
-        <p>Designed for internal school use. Uploaded files should be processed temporarily and not stored permanently.</p>
-        <p>&copy; {year} CPE Scheduling App</p>
-      </footer>
-    </main>
+              </article>
+            );
+          })}
+        </section>
+        <SelectionCriteria />
+      </main>
+      <footer><span>Designed for internal school use. Uploaded files should be processed temporarily and not stored permanently.</span><span>© {year} CPE Scheduling App</span></footer>
+    </>
   );
 }
