@@ -751,18 +751,32 @@ export async function createCombinedStepOneOutput(combinedTimetableBuffer: Buffe
 function setGridBase(sheet: any, lastColumn: number, labelColumn: number, firstGroupColumn: number, includeSummary: boolean, lastRow: number) {
   const lastColumnName = columnName(lastColumn);
   sheet.range(`A1:${lastColumnName}${lastRow}`).style("fontFamily", "Aptos Narrow").style("fontSize", 11);
-  sheet.column("A").width(24.66);
-  sheet.column("B").width(17.44);
-  sheet.column("C").width(13);
   if (includeSummary) {
-    for (let col = 4; col <= 10; col++) sheet.column(col).width(13);
-    sheet.column(11).width(19.66);
+    // Fit the bold Aptos Narrow headings on at most two lines. Leave room
+    // for a longer name or teaching subject without widening numeric totals.
+    const widths = [11, 8.75, 8.75, 7.5, 6.5, 11, 8.25, 8, 8.5, 8.5, 11.5];
+    for (let col = 1; col <= 3; col++) {
+      for (let row = 6; row <= lastRow; row++) {
+        const text = clean(sheet.cell(row, col).value());
+        const longest = Math.max(...text.split(" ").map(word => word.length));
+        const needed = Math.max(longest, Math.ceil(text.length / 2)) + 1;
+        widths[col - 1] = Math.max(widths[col - 1], Math.min(needed, col === 1 ? 22 : 16));
+      }
+    }
+    widths.forEach((width, i) => sheet.column(i + 1).width(width));
+    sheet.range(`A6:C${lastRow}`).style("wrapText", true).style("verticalAlignment", CENTER);
+  } else {
+    sheet.column("A").width(24.66);
+    sheet.column("B").width(17.44);
+    sheet.column("C").width(13);
   }
   sheet.column(labelColumn).width(13);
-  for (let col = firstGroupColumn; col <= lastColumn; col++) sheet.column(col).width(18);
+  for (let col = firstGroupColumn; col <= lastColumn; col++) {
+    sheet.column(col).width(includeSummary ? sessionWidth(sheet, col) : 18);
+  }
   [1, 2].forEach((row) => sheet.row(row).height(24));
-  sheet.row(3).height(54);
-  sheet.row(4).height(72);
+  sheet.row(3).height(includeSummary ? 2 * SCHEDULE_LINE : 54);
+  sheet.row(4).height(includeSummary ? 3 * SCHEDULE_LINE : 72);
   setFill(sheet.range(`A1:${includeSummary ? "J4" : "C4"}`), BLACK);
   sheet.range(`${columnName(labelColumn)}1:${columnName(labelColumn)}4`).style("bold", true).style("fontFamily", "Arial").style("fontSize", 9).style("wrapText", true).style("verticalAlignment", CENTER);
   sheet.range(`${columnName(firstGroupColumn)}1:${columnName(lastColumn)}4`).style("fontFamily", "Arial").style("fontSize", 9).style("wrapText", true).style("verticalAlignment", CENTER);
@@ -946,25 +960,37 @@ function lastNamedRow(sheet: any) {
   throw new Error(`No invigilators found in '${sheet.name()}'.`);
 }
 
-function setScheduleHeader(sheet: any) {
-  function label(row: number, from: number, to: number, text: string, color: string, ink = "FF172D2B") {
-    const range = sheet.range(`${columnName(from)}${row}:${columnName(to)}${row}`);
-    if (to > from) range.merged(true);
-    setFill(range, color);
-    range.style("horizontalAlignment", CENTER).style("verticalAlignment", CENTER)
-      .style("fontColor", { rgb: ink }).style("fontSize", 11).style("bold", true).style("wrapText", true);
-    setText(sheet, row, from, text);
+// One line of the template's 11 pt Aptos Narrow text, including Excel's leading.
+const SCHEDULE_LINE = 18;
+
+// A session may group several papers. Widen only the affected columns
+// so that codes fit in two lines and subject names fit in three.
+function sessionWidth(sheet: any, col: number) {
+  const codes = clean(sheet.cell(3, col).value()).split(/,\s*/);
+  const words = clean(sheet.cell(4, col).value()).split(" ");
+  let width = Math.max(18, Math.ceil(codes.length / 2) * 9);
+  // Estimate wrapped Arial 9 text in Excel column-width units.
+  const lengths = words.map(word => Math.ceil(word.length * 1.2));
+  for (; width < 255; width++) {
+    let lines = 1, used = 0;
+    for (const n of lengths) {
+      if (used && used + 1 + n > width - 1) { lines++; used = 0; }
+      used += (used ? 1 : 0) + n;
+      if (used > width - 1) { lines = 4; break; }
+    }
+    if (lines <= 3) break;
   }
-  const dark = "FF214840", white = "FFFFFFFF", pale = "FFEAF3EE";
-  const title = sheet.range("A1:K3").merged(true);
+  return Math.min(width, 255);
+}
+
+function setScheduleHeader(sheet: any) {
+  const dark = "FF214840", white = "FFFFFFFF";
+  const title = sheet.range("A1:K4").merged(true);
   setFill(title, dark);
   title.style("horizontalAlignment", CENTER).style("verticalAlignment", CENTER)
     .style("fontColor", { rgb: white }).style("fontSize", 18).style("bold", true);
   setText(sheet, 1, 1, "INVIGILATION DUTY SCHEDULE");
-  label(4, 1, 3, "Teacher details", pale);
-  label(4, 4, 8, "Invigilation totals\nDuties and minutes include normal and AA only. Standby is counted separately.", pale);
-  label(4, 9, 11, "Session totals\nAM, PM and double-duty days include standby.", pale);
-  sheet.row(5).height(39);
+  sheet.row(5).height(2 * SCHEDULE_LINE);
   sheet.range("A5:K5").style("verticalAlignment", CENTER).style("wrapText", true);
   sheet.range("D5:K5").style("horizontalAlignment", CENTER);
 }
@@ -996,13 +1022,10 @@ function createScheduleSheet(workbook: any, unavailability: any) {
     for (let row = 1; row <= 4; row++) setText(schedule, row, dest, unavailability.cell(row, unavCol).value());
   }
   setGridBase(schedule, lastColumn, 12, 13, true, lastTeacherRow);
-  setFill(schedule.range("D1:K4"), BLACK);
-  setFill(schedule.range("L1:L4"));
-  schedule.range(`D5:L${lastTeacherRow}`).style("wrapText", true);
+  schedule.range(`D5:K${lastTeacherRow}`).style("wrapText", true).style("verticalAlignment", CENTER);
   const dutyGrid = schedule.range(`M6:${lastColumnName}${lastTeacherRow}`);
   dutyGrid.style("horizontalAlignment", CENTER).style("verticalAlignment", CENTER);
   applyBorder(dutyGrid);
-  applyBorder(schedule.range(`K1:${lastColumnName}4`));
   setScheduleHeader(schedule);
   return schedule;
 }
@@ -1626,9 +1649,21 @@ function writeSchedule(schedule: any, papers: Paper[], invigilators: Invigilator
   }
   setSummaryFormulas(schedule, papers, 6, lastRow);
   const noteRow = lastRow + 2;
+  // Keep notes readable under narrow columns. Split long lists before
+  // reaching Excel's maximum row height, leaving the legend below them.
+  const notes = shortages.map(item => `${item.code} ${item.duty}: required ${item.required}, assigned ${item.assigned}`);
+  if (!notes.length) notes.push("All grouped duty requirements filled.");
   setText(schedule, noteRow, 1, "Scheduling notes");
-  setText(schedule, noteRow, 2, shortages.length === 0 ? "All grouped duty requirements filled." : shortages.map((item) => `${item.code} ${item.duty}: required ${item.required}, assigned ${item.assigned}`).join("; "));
-  writeLegend(schedule, noteRow + 1, [
+  let nextRow = noteRow;
+  for (let i = 0; i < notes.length; i += 16) {
+    const batch = notes.slice(i, i + 16);
+    schedule.row(nextRow).height(SCHEDULE_LINE * Math.max(2, Math.ceil(batch.length / 2) + 1));
+    schedule.range(`A${nextRow}:K${nextRow}`).style("verticalAlignment", CENTER).style("wrapText", true);
+    schedule.range(`B${nextRow}:K${nextRow}`).merged(true);
+    setText(schedule, nextRow, 2, batch.join("; "));
+    nextRow++;
+  }
+  writeLegend(schedule, nextRow, [
     ["", "Subject clash. The teacher teaches the subject being invigilated.", RED],
     ["", "Staffing shortfall. Check the paper code in Scheduling notes.", ORANGE],
     ["", "Assigned duty", YELLOW],
