@@ -385,23 +385,31 @@ function findHeaderColumnInRow(sheet: any, row: number, headers: string[]) {
 }
 
 function timetableColumns(sheet: any) {
-  const ecEnd = findHeaderColumnOptional(sheet, 3, ["EC End Time"]);
+  // The iEXAMS export normally has two title rows. Leave those rows as
+  // supplied, including when the school has removed either or both of them.
+  const header = [3, 2, 1].find(row => findHeaderColumnOptional(sheet, row, ["Date"]) &&
+    findHeaderColumnOptional(sheet, row, ["Subject Code"]));
+  if (!header) throw new Error("Could not find the Date and Subject Code headings in the first three rows.");
+  const ecEnd = findHeaderColumnOptional(sheet, header, ["EC End Time"]);
   return {
-    date: findHeaderColumnInRow(sheet, 3, ["Date"]),
-    time: findHeaderColumnInRow(sheet, 3, ["Time"]),
-    code: findHeaderColumnInRow(sheet, 3, ["Subject Code"]),
-    paperNo: findHeaderColumnInRow(sheet, 3, ["Paper No"]),
-    subjectName: findHeaderColumnInRow(sheet, 3, ["Subject Name"]),
-    duration: findHeaderColumnInRow(sheet, 3, ["Duration (HH:MM)", "Duration"]),
-    remarks: findHeaderColumnOptional(sheet, 3, ["Remarks"]),
-    total: findHeaderColumnOptional(sheet, 4, ["Total"]),
+    header,
+    detail: header + 1,
+    firstPaper: header + 2,
+    date: findHeaderColumnInRow(sheet, header, ["Date"]),
+    time: findHeaderColumnInRow(sheet, header, ["Time"]),
+    code: findHeaderColumnInRow(sheet, header, ["Subject Code"]),
+    paperNo: findHeaderColumnInRow(sheet, header, ["Paper No"]),
+    subjectName: findHeaderColumnInRow(sheet, header, ["Subject Name"]),
+    duration: findHeaderColumnInRow(sheet, header, ["Duration (HH:MM)", "Duration"]),
+    remarks: findHeaderColumnOptional(sheet, header, ["Remarks"]),
+    total: findHeaderColumnOptional(sheet, header + 1, ["Total"]),
     ecEnd
   };
 }
 
-function helperColumns(sheet: any) {
-  const invigilators = findHeaderColumnOptional(sheet, 3, ["No. of Invigilators"]);
-  const duration = findHeaderColumnOptional(sheet, 3, ["Duration of Papers"]);
+function helperColumns(sheet: any, header: number) {
+  const invigilators = findHeaderColumnOptional(sheet, header, ["No. of Invigilators"]);
+  const duration = findHeaderColumnOptional(sheet, header, ["Duration of Papers"]);
   return { invigilators, duration };
 }
 
@@ -482,8 +490,8 @@ function joinDeduped(values: string[]) {
 function collectExamRows(examSheet: any) {
   const rows: ExamRow[] = [];
   const columns = timetableColumns(examSheet);
-  const helpers = helperColumns(examSheet);
-  for (let row = 5; row <= usedLastRow(examSheet); row++) {
+  const helpers = helperColumns(examSheet, columns.header);
+  for (let row = columns.firstPaper; row <= usedLastRow(examSheet); row++) {
     const sourceDate = clean(examSheet.cell(row, columns.date).value());
     const timeText = clean(examSheet.cell(row, columns.time).value());
     const code = clean(examSheet.cell(row, columns.code).value());
@@ -513,7 +521,7 @@ function timetableIssues(sheet: any) {
   const groups = new Map<string, number[]>();
   const duplicates = new Set<number>();
   const last = usedLastRow(sheet);
-  for (let row = 5; row <= last; row++) {
+  for (let row = columns.firstPaper; row <= last; row++) {
     const code = clean(sheet.cell(row, columns.code).value());
     const paper = clean(sheet.cell(row, columns.paperNo).value());
     // Ignore empty template rows, even when they have borders or total formulas.
@@ -539,13 +547,7 @@ const UNDATED = "Missing date";
 const CHECK_DATES = "Check highlighted rows on Exam Dates";
 const REPEAT_STEP = "Correct the original timetable and run Step 1 again before entering teacher availability.";
 
-function warningLabel(sheet: any, address: string, value: string, fill: string, ink = "FFFFFFFF") {
-  const range = sheet.range(address).merged(true);
-  setFill(range, fill);
-  range.style("bold", true).style("fontSize", 10).style("fontColor", { rgb: ink })
-    .style("horizontalAlignment", CENTER).style("verticalAlignment", CENTER).style("wrapText", true);
-  sheet.cell(address.split(":")[0]).value(value);
-}
+
 
 type LegendEntry = [string, string, string?];
 
@@ -582,10 +584,10 @@ const examLegend: LegendEntry[] = [
 ];
 
 function lastExamDataRow(sheet: any, columns: ReturnType<typeof timetableColumns>) {
-  for (let r = usedLastRow(sheet); r >= 5; r--) {
+  for (let r = usedLastRow(sheet); r >= columns.firstPaper; r--) {
     if ([columns.date, columns.code, columns.paperNo, columns.subjectName].some(c => clean(sheet.cell(r, c).value()))) return r;
   }
-  return 4;
+  return columns.detail;
 }
 
 function markTimetable(sheet: any, issues: ReturnType<typeof timetableIssues>) {
@@ -595,7 +597,7 @@ function markTimetable(sheet: any, issues: ReturnType<typeof timetableIssues>) {
   for (const col of [columns.code, columns.paperNo]) {
     sheet.column(col).width(Math.max(sheet.column(col).width() || 0, 11));
   }
-  const helpers = helperColumns(sheet);
+  const helpers = helperColumns(sheet, columns.header);
   const lastInput = helpers.invigilators - 1;
   const legendRow = lastExamDataRow(sheet, columns) + 2;
   writeLegend(sheet, legendRow, examLegend,
@@ -617,10 +619,19 @@ function markTimetable(sheet: any, issues: ReturnType<typeof timetableIssues>) {
   }
 }
 
+function examLegendRow(sheet: any, firstPaper: number) {
+  for (let row = usedLastRow(sheet); row >= firstPaper; row--) {
+    if (sheet.cell(row, 1).value() === "Legend" && sheet.cell(row + 1, 2).value() === "=" &&
+        sheet.cell(row + 1, 3).value() === examLegend[0][1]) return row;
+  }
+  return 0;
+}
+
 // Allow a corrected Step 1 file to be submitted to Step 1 again. Remove only
 // our warning colours and bands before rebuilding the session columns.
 function clearTimetableWarnings(sheet: any) {
-  const helpers = helperColumns(sheet);
+  const columns = timetableColumns(sheet);
+  const helpers = helperColumns(sheet, columns.header);
   if (!helpers.invigilators || !helpers.duration) return;
   const start = sheet.cell("G1").value() === "Missing exam date" ? 7 : helpers.invigilators;
   if (sheet.cell(1, start).value() === "Missing exam date" &&
@@ -628,18 +639,15 @@ function clearTimetableWarnings(sheet: any) {
     clearLegacyLegend(sheet, start);
   } else {
     // Remove our footer before parsing a workbook submitted to Step 1 again.
-    const last = usedLastRow(sheet);
-    let legend = last;
-    while (legend >= 5 && !(sheet.cell(legend, 1).value() === "Legend" &&
-      sheet.cell(legend + 1, 2).value() === "=" && sheet.cell(legend + 1, 3).value() === examLegend[0][1])) legend--;
-    if (legend < 5) return;
+    const legend = examLegendRow(sheet, columns.firstPaper);
+    if (!legend) return;
     for (let row = legend; row <= legend + examLegend.length; row++) {
       sheet.range("C" + row + ":J" + row).merged(false);
       sheet.range("A" + row + ":J" + row).clear();
       setFill(sheet.cell(row, 1));
     }
   }
-  clearTimetableColours(sheet, helpers.duration);
+  clearTimetableColours(sheet, helpers.duration, columns.firstPaper);
 }
 
 function clearLegacyLegend(sheet: any, start: number) {
@@ -658,9 +666,9 @@ function clearLegacyLegend(sheet: any, start: number) {
   }
 }
 
-function clearTimetableColours(sheet: any, durationColumn: number) {
+function clearTimetableColours(sheet: any, durationColumn: number, firstPaper: number) {
   const last = usedLastRow(sheet);
-  for (let r = 5; r <= last; r++) {
+  for (let r = firstPaper; r <= last; r++) {
     for (let c = 1; c <= durationColumn + 2; c++) {
       const cell = sheet.cell(r, c);
       const color = cell.style("fill")?.color?.rgb?.slice(-6);
@@ -677,7 +685,9 @@ function clearTimetableColours(sheet: any, durationColumn: number) {
 function ensureCombinedExamDatesSheet(workbook: any) {
   const firstSheet = workbook.sheet(0);
   const columns = timetableColumns(firstSheet);
-  const helperStart = (columns.ecEnd || usedLastColumn(firstSheet)) + 1;
+  const { header, detail, firstPaper } = columns;
+  const existing = helperColumns(firstSheet, header);
+  const helperStart = existing.invigilators || (columns.ecEnd || usedLastColumn(firstSheet)) + 1;
   const invigilatorStart = helperStart;
   const durationStart = helperStart + 3;
   const helperEnd = helperStart + 7;
@@ -690,22 +700,22 @@ function ensureCombinedExamDatesSheet(workbook: any) {
     if (sheet) workbook.deleteSheet(sheet);
   }
 
-  setText(firstSheet, 3, invigilatorStart, "No. of Invigilators");
-  setText(firstSheet, 3, durationStart, "Duration of Papers");
+  setText(firstSheet, header, invigilatorStart, "No. of Invigilators");
+  setText(firstSheet, header, durationStart, "Duration of Papers");
   for (let column = invigilatorStart + 1; column <= helperEnd; column++) {
-    if (column !== durationStart) setText(firstSheet, 3, column, "");
+    if (column !== durationStart) setText(firstSheet, header, column, "");
   }
-  setText(firstSheet, 4, invigilatorStart, "Normal");
-  setText(firstSheet, 4, invigilatorStart + 1, "AA/Prompter");
-  setText(firstSheet, 4, invigilatorStart + 2, "Standby");
-  setText(firstSheet, 4, durationStart, "Session");
-  setText(firstSheet, 4, durationStart + 1, "Normal");
-  setText(firstSheet, 4, durationStart + 2, "AA");
-  setText(firstSheet, 4, durationStart + 3, "");
-  setText(firstSheet, 4, durationStart + 4, "");
+  setText(firstSheet, detail, invigilatorStart, "Normal");
+  setText(firstSheet, detail, invigilatorStart + 1, "AA/Prompter");
+  setText(firstSheet, detail, invigilatorStart + 2, "Standby");
+  setText(firstSheet, detail, durationStart, "Session");
+  setText(firstSheet, detail, durationStart + 1, "Normal");
+  setText(firstSheet, detail, durationStart + 2, "AA");
+  setText(firstSheet, detail, durationStart + 3, "");
+  setText(firstSheet, detail, durationStart + 4, "");
 
   let examRows = 0;
-  for (let row = 5; row <= usedLastRow(firstSheet); row++) {
+  for (let row = firstPaper; row <= usedLastRow(firstSheet); row++) {
     const sourceDate = clean(firstSheet.cell(row, columns.date).value());
     const code = clean(firstSheet.cell(row, columns.code).value());
     const paperNo = clean(firstSheet.cell(row, columns.paperNo).value());
@@ -726,17 +736,17 @@ function ensureCombinedExamDatesSheet(workbook: any) {
 
   if (examRows === 0) throw new Error("No exam rows found in the combined examination timetable input.");
   const lastExamRow = lastExamDataRow(firstSheet, columns);
-  const invigilatorHeader = `${columnName(invigilatorStart)}3:${columnName(invigilatorStart + 2)}3`;
-  const durationHeader = `${columnName(durationStart)}3:${columnName(durationStart + 2)}3`;
+  const invigilatorHeader = `${columnName(invigilatorStart)}${header}:${columnName(invigilatorStart + 2)}${header}`;
+  const durationHeader = `${columnName(durationStart)}${header}:${columnName(durationStart + 2)}${header}`;
   firstSheet.range(invigilatorHeader).merged(true);
   firstSheet.range(durationHeader).merged(true);
-  firstSheet.range(`${columnName(invigilatorStart)}3:${columnName(durationStart + 2)}4`).style("bold", true).style("fontFamily", "Aptos Narrow").style("fontSize", 11).style("horizontalAlignment", CENTER);
-  applyBorder(firstSheet.range(`${columnName(invigilatorStart)}3:${columnName(durationStart + 2)}4`));
-  setFill(firstSheet.range(`${columnName(invigilatorStart)}3:${columnName(durationStart + 2)}4`), HEADER_GREY);
-  setFill(firstSheet.range(`${columnName(invigilatorStart)}5:${columnName(invigilatorStart + 2)}${lastExamRow}`), YELLOW);
-  applyBorder(firstSheet.range(`${columnName(invigilatorStart)}5:${columnName(invigilatorStart + 2)}${lastExamRow}`));
-  firstSheet.range(`${columnName(durationStart)}5:${columnName(durationStart + 2)}${lastExamRow}`).style("fontFamily", "Aptos Narrow").style("fontSize", 11).style("horizontalAlignment", CENTER);
-  applyBorder(firstSheet.range(`${columnName(durationStart)}5:${columnName(durationStart + 2)}${lastExamRow}`));
+  firstSheet.range(`${columnName(invigilatorStart)}${header}:${columnName(durationStart + 2)}${detail}`).style("bold", true).style("fontFamily", "Aptos Narrow").style("fontSize", 11).style("horizontalAlignment", CENTER);
+  applyBorder(firstSheet.range(`${columnName(invigilatorStart)}${header}:${columnName(durationStart + 2)}${detail}`));
+  setFill(firstSheet.range(`${columnName(invigilatorStart)}${header}:${columnName(durationStart + 2)}${detail}`), HEADER_GREY);
+  setFill(firstSheet.range(`${columnName(invigilatorStart)}${firstPaper}:${columnName(invigilatorStart + 2)}${lastExamRow}`), YELLOW);
+  applyBorder(firstSheet.range(`${columnName(invigilatorStart)}${firstPaper}:${columnName(invigilatorStart + 2)}${lastExamRow}`));
+  firstSheet.range(`${columnName(durationStart)}${firstPaper}:${columnName(durationStart + 2)}${lastExamRow}`).style("fontFamily", "Aptos Narrow").style("fontSize", 11).style("horizontalAlignment", CENTER);
+  applyBorder(firstSheet.range(`${columnName(durationStart)}${firstPaper}:${columnName(durationStart + 2)}${lastExamRow}`));
   return firstSheet;
 }
 
@@ -831,8 +841,7 @@ export async function createUnavailabilitySheet(examDatesBuffer: Buffer) {
   });
   setGridBase(unavailability, lastColumn, 4, 5, false, templateLastRow);
   if (issues.affected.size) {
-    warningLabel(unavailability, "A1:C2", CHECK_DATES, TIMETABLE_ALERT);
-    warningLabel(unavailability, "A3:C4", REPEAT_STEP, CHECK_ROW, "FF632921");
+
     groups.forEach((group, index) => {
       if (group.date === UNDATED) {
         const cell = unavailability.cell(1, index + 5);
@@ -1033,10 +1042,10 @@ function createScheduleSheet(workbook: any, unavailability: any) {
 function collectPapers(examDates: any, schedule: any, unavailability: any) {
   const reqByCode = new Map<string, any>();
   const columns = timetableColumns(examDates);
-  const helpers = helperColumns(examDates);
+  const helpers = helperColumns(examDates, columns.header);
   const invigilatorStart = helpers.invigilators || 16;
   const durationStart = helpers.duration || 19;
-  for (let row = 5; row <= usedLastRow(examDates); row++) {
+  for (let row = columns.firstPaper; row <= usedLastRow(examDates); row++) {
     const sourceCode = clean(examDates.cell(row, columns.code).value());
     const paperNo = clean(examDates.cell(row, columns.paperNo).value());
     const code = sourceCode && paperNo ? `${sourceCode}/${paperNo}` : "";
@@ -1681,7 +1690,9 @@ export async function createDutyScheduleSheet(unavailabilityBuffer: Buffer) {
   if (!examDates || !unavailability) throw new Error("Workbook must contain Exam Dates and Unavailability sheets.");
   // The availability grid is a snapshot. Editing a flagged date or code in
   // Exam Dates alone would leave its old session and blocked dates in place.
-  if (unavailability.cell("A1").value() === CHECK_DATES || timetableIssues(examDates).affected.size) {
+  const { firstPaper } = timetableColumns(examDates);
+  if (unavailability.cell("A1").value() === CHECK_DATES || examLegendRow(examDates, firstPaper) ||
+      timetableIssues(examDates).affected.size) {
     throw new Error("Check Exam Dates for missing dates or duplicate papers. " + REPEAT_STEP);
   }
   const schedule = createScheduleSheet(workbook, unavailability);
